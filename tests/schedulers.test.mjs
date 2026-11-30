@@ -5,12 +5,11 @@ import { accessSync, constants, existsSync, mkdtempSync, readFileSync, realpathS
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
-const loadWorkflow = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
-// Run the literal Bash steps from each workflow, not copies of their scheduling/HTTP logic.
-const steps = yaml => [...yaml.matchAll(/^        run: \|\r?\n((?:          [^\n]*(?:\n|$)|\r?\n)+)/gm)]
+const workflow = readFileSync(new URL('../.github/workflows/post-stats-rollup.yml', import.meta.url), 'utf8');
+// Run the literal Bash steps, not copies of their scheduling/HTTP logic.
+const scripts = [...workflow.matchAll(/^        run: \|\r?\n((?:          [^\n]*(?:\n|$)|\r?\n)+)/gm)]
   .map(([, block]) => block.replace(/^          /gm, ''));
-const workflow = loadWorkflow('post-stats-rollup'), mail = loadWorkflow('email-drain');
-const scripts = steps(workflow), [spacing, post] = scripts, [drain] = steps(mail);
+const [spacing, post] = scripts;
 function executable(name) {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     try { const p = join(dir, name); accessSync(p, constants.X_OK); return realpathSync(p); } catch { /* Try next PATH entry. */ }
@@ -96,33 +95,4 @@ test('only HTTPS POST to the configured origin; logs allowlisted status and wate
   for (const body of ['', '<html>error</html>', '{"status":"bad","through":2}', '{"status":"published","through":-1}']) {
     assert.match(f.run(post, { BODY: body }, false), /未收到预期/);
   }
-});
-
-test('mail drain remains a separate daily 00:05 Asia/Shanghai workflow with no repository permissions', () => {
-  assert.equal(steps(mail).length, 1);
-  assert.match(mail, /- cron: '5 16 \* \* \*'/);
-  assert.match(mail, /^  workflow_dispatch:/m);
-  assert.match(mail, /^permissions: \{\}\nconcurrency:\n  group: production-blog-email-drain\n  cancel-in-progress: false$/m);
-  assert.doesNotMatch(mail, /^\s*(?:- )?uses:|^\s*(?:pull_request(?:_target)?|push):/m);
-  assert.deepEqual([...mail.matchAll(/\$\{\{ secrets\.(\w+) \}\}/g)].map(x => x[1]).sort(), ['CRON_SECRET', 'SITE_URL']);
-});
-
-test('mail caller accepts the drain contract without publishing results or following redirects', { skip: noTools }, t => {
-  const f = fixture(t);
-  for (const drained of [0, 2]) {
-    const log = f.run(drain, { BODY: JSON.stringify({ data: { drained, results: [marker] } }) });
-    assert.deepEqual(JSON.parse(log), { drained });
-    const args = f.args();
-    assert.equal(args.at(-1), 'https://blog.example.com/api/cron/drain');
-    assert.equal(args[args.indexOf('--request') + 1], 'POST');
-    assert.equal(args[args.indexOf('--header') + 1], `Authorization: Bearer ${token}`);
-    assert.equal(args[args.indexOf('--proto') + 1], '=https');
-    assert.ok(!args.some(a => ['--location', '--location-trusted', '-L', '--retry', '--verbose', '-v'].includes(a)));
-  }
-  for (const invalid of [{ SITE_URL: 'http://blog.example.com' }, { CRON_SECRET: '' }]) {
-    f.run(drain, invalid, false); assert.deepEqual(f.args(), []);
-  }
-  for (const code of ['302', '401', '503']) assert.match(f.run(drain, { HTTP: code, BODY: marker }, false), new RegExp('HTTP ' + code));
-  f.run(drain, { CURL_RC: '28' }, false);
-  for (const body of ['<html>error</html>', '{"data":{"drained":-1}}', '{}']) f.run(drain, { BODY: body }, false);
 });

@@ -1,6 +1,6 @@
 #!/bin/sh
 # 宝塔计划任务 → Shell 脚本：将本文件全文粘贴到内容框。
-# check = 本地预检（不联网）；stats = 文章统计；mail = 邮件续发。
+# check = 本地预检（不联网）；stats = 文章统计汇总。
 PANEL_TASK=check
 PANEL_CONFIG=/etc/auto-bt/cron.conf
 
@@ -102,15 +102,15 @@ def deadline(_signum, _frame):
     raise TimeoutError('HTTPS time limit exceeded')
 
 
-def post(task, host, port, key, tls):
-    route, seconds = ('/blog-stats/rollup', 45) if task == 'stats' else ('/api/cron/drain', 600)
+def post_rollup(host, port, key, tls):
+    timeout, limit = 45, 32768
     client = http.client.HTTPSConnection(host, port, timeout=8, context=tls)
     previous = signal.signal(signal.SIGALRM, deadline)
-    signal.alarm(seconds)
+    signal.alarm(timeout)
     try:
         client.connect()
-        client.sock.settimeout(seconds)
-        client.request('POST', route, body=b'', headers={
+        client.sock.settimeout(timeout)
+        client.request('POST', '/blog-stats/rollup', body=b'', headers={
             'Authorization': b'Bearer ' + key.encode('utf-8'),
             'User-Agent': 'auto-bt-panel/1',
         })
@@ -119,19 +119,17 @@ def post(task, host, port, key, tls):
             if status == 401:
                 raise TaskError('HTTP 401：请核对正式域名及 CRON_SECRET 是否与生产端一致。')
             if status == 503:
-                raise TaskError('HTTP 503：检查生产函数配置和日志；统计任务也需检查 KV 绑定。')
+                raise TaskError('HTTP 503：检查生产函数配置、KV 绑定和日志。')
             if status != 200:
                 raise TaskError('HTTP {}：检查正式域名、路由及生产函数日志。'.format(status))
-            if task == 'stats':
-                if response.length is not None and response.length > 32768:
-                    raise TaskError('统计响应超过 32 KiB，未输出正文。')
-                data = response.read(32769)
-                if len(data) > 32768:
-                    raise TaskError('统计响应超过 32 KiB，未输出正文。')
-                if response.length not in (None, 0):
-                    raise http.client.IncompleteRead(data)
-                return data
-            return response.read()
+            if response.length is not None and response.length > limit:
+                raise TaskError('统计响应超过 32 KiB，未输出正文。')
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise TaskError('统计响应超过 32 KiB，未输出正文。')
+            if response.length not in (None, 0):
+                raise http.client.IncompleteRead(data)
+            return data
     except (OSError, http.client.HTTPException, ValueError):
         raise TaskError('无法确认生产接口结果；请检查网络、TLS 和生产日志，不要立即重试。') from None
     finally:
@@ -140,22 +138,15 @@ def post(task, host, port, key, tls):
         client.close()
 
 
-def nonnegative_int(value):
-    if type(value) is float and value.is_integer():
-        value = int(value)
-    if type(value) is not int or value < 0:
-        raise ValueError
-    return value
-
-
-def result_summary(task, body):
+def rollup_summary(body):
     try:
         data = json.loads(body)
-        if task == 'mail':
-            return {'drained': nonnegative_int(data['data']['drained'])}
-        status = data['status']
-        through = nonnegative_int(data['through'])
-        if status not in ('published', 'pending', 'cleaning', 'idle', 'settling') or through > 9999999999999:
+        status, through = data['status'], data['through']
+        if type(through) is float and through.is_integer():
+            through = int(through)
+        if type(through) is not int or not 0 <= through <= 9999999999999:
+            raise ValueError
+        if status not in ('published', 'pending', 'cleaning', 'idle', 'settling'):
             raise ValueError
         stamp = datetime.fromtimestamp(through // 1000, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') if through else None
         return {'status': status, 'through': through, 'through_utc': stamp}
@@ -174,36 +165,34 @@ def run(task, config):
         log(task, '本地配置和运行环境检查通过；未调用生产接口。')
         return
 
-    with state_file(state, task + '.lock').open('ab') as lock:
+    with state_file(state, 'stats.lock').open('ab') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             log(task, '上一轮仍在运行，本轮跳过。')
             return
-        marker = state_file(state, 'stats.last') if task == 'stats' else None
-        if marker is not None:
-            if marker.exists() and time.time() - marker.stat().st_mtime < 65:
-                log(task, '距离上一轮请求不足 65 秒，本轮跳过。')
-                return
-            marker.touch(mode=0o600)
+        marker = state_file(state, 'stats.last')
+        if marker.exists() and time.time() - marker.stat().st_mtime < 65:
+            log(task, '距离上一轮请求不足 65 秒，本轮跳过。')
+            return
+        marker.touch(mode=0o600)
         try:
-            body = post(task, host, port, key, tls)
+            body = post_rollup(host, port, key, tls)
         finally:
-            if marker is not None:
-                try:
-                    marker.touch(mode=0o600)
-                except OSError:
-                    raise TaskError('请求可能已执行，但无法更新请求时间；请先检查生产日志，不要立即重试。') from None
-        log(task, json.dumps(result_summary(task, body), separators=(',', ':')))
+            try:
+                marker.touch(mode=0o600)
+            except OSError:
+                raise TaskError('请求可能已执行，但无法更新请求时间；请先检查生产日志，不要立即重试。') from None
+        log(task, json.dumps(rollup_summary(body), separators=(',', ':')))
 
 
 def main(args):
     os.umask(0o077)
-    help_text = '宝塔面板请全文粘贴脚本并设置 PANEL_TASK=check、stats 或 mail。'
+    help_text = '宝塔面板请全文粘贴脚本并设置 PANEL_TASK=check 或 stats。'
     if len(args) == 1 and args[0] in ('--help', '-h'):
         emit(help_text)
         return 0
-    if not 1 <= len(args) <= 2 or args[0] not in ('check', 'stats', 'mail'):
+    if not 1 <= len(args) <= 2 or args[0] not in ('check', 'stats'):
         emit(help_text, sys.stderr)
         return 2
     task = args[0]

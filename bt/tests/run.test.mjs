@@ -18,10 +18,8 @@ const secretMarker = 'fixture-secret-sentinel';
 const secret = String.raw`${secretMarker}-$NOT_EXPANDED#\"'=just-for-tests`;
 const privateBody = 'private-response-sentinel';
 const statsRoute = '/blog-stats/rollup';
-const mailRoute = '/api/cron/drain';
 const through = 1735689600000;
 const statsBody = (status = 'published', value = through) => JSON.stringify({ status, through: value, private: privateBody });
-const mailBody = (drained = 0) => JSON.stringify({ data: { drained, private: privateBody } });
 
 function executable(name) {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
@@ -113,7 +111,7 @@ authorityKeyIdentifier = keyid:always
       req.socket.destroy();
       return;
     }
-    const body = reply.body ?? (req.url === statsRoute ? statsBody() : mailBody());
+    const body = reply.body ?? statsBody();
     res.writeHead(reply.status ?? 200, {
       'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...reply.headers,
     });
@@ -145,8 +143,8 @@ with open(sys.argv[1], 'ab') as locked:
       const ago = new Date(Date.now() - seconds * 1000);
       utimesSync(timestamp, ago, ago);
     },
-    async run(task = 'check', { path = config, ok = true, trust = true, heldLock, legacy = false } = {}) {
-      assert.ok(['check', 'stats', 'mail'].includes(task));
+    async run(task = 'check', { path = config, ok = true, trust = true, holdStatsLock = false, legacy = false } = {}) {
+      assert.ok(['check', 'stats'].includes(task));
       const args = legacy ? [runScript, task, path] : ['-s'];
       const input = legacy ? '' : source
         .replace(taskLine, `PANEL_TASK=${task}`)
@@ -155,8 +153,8 @@ with open(sys.argv[1], 'ab') as locked:
         ...localEnv, ...(trust ? { SSL_CERT_FILE: cert } : {}),
         SSL_CERT_DIR: join(dir, 'no-ca-directory'),
       };
-      const result = await processResult(heldLock ? python : shell,
-        heldLock ? ['-c', holdLock, join(state, `${heldLock}.lock`), shell, ...args] : args,
+      const result = await processResult(holdStatsLock ? python : shell,
+        holdStatsLock ? ['-c', holdLock, join(state, 'stats.lock'), shell, ...args] : args,
         { cwd: dir, env, input });
       assert.ok(!result.log.includes(secretMarker) && !result.log.includes(privateBody), 'logs exposed a secret or raw response');
       assert.equal(result.signal, null, result.log);
@@ -172,8 +170,8 @@ function summary(log) {
   return JSON.parse(lines[0].slice(lines[0].indexOf('{')));
 }
 
-function assertPost(f, before, path) {
-  assert.deepEqual(f.requests.slice(before), [{ method: 'POST', path, authorization: `Bearer ${secret}` }]);
+function assertPost(f, before) {
+  assert.deepEqual(f.requests.slice(before), [{ method: 'POST', path: statsRoute, authorization: `Bearer ${secret}` }]);
 }
 
 test('pasting the default script into /bin/sh -s preflights without network access', options, async t => {
@@ -194,21 +192,20 @@ test('panel stats sends one authenticated HTTPS POST per run and emits only its 
     assert.deepEqual(summary(await f.run('stats')), {
       status, through: value, through_utc: value ? '2025-01-01T00:00:00Z' : null,
     });
-    assertPost(f, before, statsRoute);
+    assertPost(f, before);
     f.ageStats();
   }
   assert.deepEqual(readdirSync(f.state).sort(), ['stats.last', 'stats.lock']);
 });
 
-test('panel mail and legacy file arguments both use the mail endpoint and emit only drained', options, async t => {
+test('legacy file arguments still support offline preflight and authenticated stats', options, async t => {
   const f = await fixture(t);
-  for (const [drained, legacy] of [[0, false], [2, true]]) {
-    f.respond({ body: mailBody(drained) });
-    const before = f.requests.length;
-    assert.deepEqual(summary(await f.run('mail', { legacy })), { drained });
-    assertPost(f, before, mailRoute);
-  }
-  assert.deepEqual(readdirSync(f.state), ['mail.lock']);
+  assert.match(await f.run('check', { legacy: true }), /未调用生产接口/);
+  assert.equal(f.connections(), 0);
+  assert.deepEqual(summary(await f.run('stats', { legacy: true })), {
+    status: 'published', through, through_utc: '2025-01-01T00:00:00Z',
+  });
+  assertPost(f, 0);
 });
 
 test('redirects and HTTP errors report status without following or retrying', options, async t => {
@@ -217,25 +214,24 @@ test('redirects and HTTP errors report status without following or retrying', op
   for (const status of [302, 401, 503]) {
     f.respond({ status, body: raw, headers: { Location: `${f.origin}/must-not-follow` } });
     const before = f.requests.length;
-    assert.match(await f.run('mail', { ok: false }), new RegExp(`HTTP\\s+${status}\\b`));
-    assertPost(f, before, mailRoute);
+    assert.match(await f.run('stats', { ok: false }), new RegExp(`HTTP\\s+${status}\\b`));
+    assertPost(f, before);
+    f.ageStats();
   }
 });
 
-test('malformed bodies and invalid stats or mail schemas fail without logging the response', options, async t => {
+test('malformed bodies and invalid stats schemas fail without logging the response', options, async t => {
   const f = await fixture(t);
-  for (const [task, path, body] of [
-    ['mail', mailRoute, `<html>${privateBody}</html>`],
-    ['mail', mailRoute, mailBody(-1)],
-    ['mail', mailRoute, mailBody(true)],
-    ['stats', statsRoute, statsBody('unknown', 0)],
-    ['stats', statsRoute, statsBody('published', '0')],
+  for (const body of [
+    `<html>${privateBody}</html>`,
+    statsBody('unknown', 0),
+    ...['0', true, -1, 0.5, 10_000_000_000_000].map(value => statsBody('published', value)),
   ]) {
     f.respond({ body });
     const before = f.requests.length;
-    assert.match(await f.run(task, { ok: false }), /JSON/);
-    assertPost(f, before, path);
-    if (task === 'stats') f.ageStats();
+    assert.match(await f.run('stats', { ok: false }), /JSON/);
+    assertPost(f, before);
+    f.ageStats();
   }
 });
 
@@ -244,34 +240,30 @@ test('a truncated stats response fails even if its received bytes form valid JSO
   const body = statsBody();
   f.respond({ body, headers: { 'Content-Length': Buffer.byteLength(body) + 10, Connection: 'close' } });
   await f.run('stats', { ok: false });
-  assertPost(f, 0, statsRoute);
+  assertPost(f, 0);
 });
 
-test('the production client refuses an untrusted TLS certificate before sending an HTTP request', options, async t => {
+test('the stats client refuses an untrusted TLS certificate before sending an HTTP request', options, async t => {
   const f = await fixture(t);
-  assert.match(await f.run('mail', { trust: false, ok: false }), /TLS/);
+  assert.match(await f.run('stats', { trust: false, ok: false }), /TLS/);
   assert.equal(f.connections(), 1);
   assert.deepEqual(f.requests, []);
 });
 
-test('real task locks skip a contending invocation but do not block the other task', options, async t => {
+test('the real stats lock skips a contending invocation and permits another after release', options, async t => {
   const f = await fixture(t);
   await f.run();
-  for (const task of ['stats', 'mail']) {
-    assert.match(await f.run(task, { heldLock: task }), /上一轮仍在运行/);
-    assert.equal(f.connections(), 0);
-  }
-  await f.run('mail', { heldLock: 'stats' });
-  assertPost(f, 0, mailRoute);
+  assert.match(await f.run('stats', { holdStatsLock: true }), /上一轮仍在运行/);
+  assert.equal(f.connections(), 0);
   await f.run('stats');
-  assertPost(f, 1, statsRoute);
+  assertPost(f, 0);
 });
 
 test('stats does not retry a dropped connection and enforces the 65-second cooldown', options, async t => {
   const f = await fixture(t);
   f.respond({ disconnect: true });
   assert.match(await f.run('stats', { ok: false }), /无法确认生产接口结果/);
-  assertPost(f, 0, statsRoute);
+  assertPost(f, 0);
   assert.equal(f.connections(), 1);
   f.respond({ body: statsBody() });
   f.ageStats(60);
@@ -279,7 +271,7 @@ test('stats does not retry a dropped connection and enforces the 65-second coold
   assert.equal(f.connections(), 1);
   f.ageStats();
   assert.deepEqual(summary(await f.run('stats')), { status: 'published', through, through_utc: '2025-01-01T00:00:00Z' });
-  assertPost(f, 1, statsRoute);
+  assertPost(f, 1);
 });
 
 test('missing, insecure, or invalid configs fail before opening a connection', options, async t => {

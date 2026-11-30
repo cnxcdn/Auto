@@ -1,24 +1,20 @@
 # Auto
 
-静态博客生产定时任务的维护入口。两个工作流独立运行，只向正式站点发送带 Bearer 鉴权的 HTTPS POST；不读取博客私库、不构建网站，也不保存 KV、Blob 或 SMTP 凭据。
+仅负责静态博客的**文章统计汇总**：每 5 分钟向正式站点的 `/blog-stats/rollup` 发送一次带 Bearer 鉴权的 HTTPS POST。阅读和点赞由同一个生产接口汇总；本仓库不读取博客私库、不构建网站，也不保存 KV、Blob 或 SMTP 凭据。邮件续发归 Blog 项目维护，不由本仓库调度。
 
-| 工作流 | 计划时间 | 接口 |
-| --- | --- | --- |
-| [文章统计汇总](.github/workflows/post-stats-rollup.yml) | 每 5 分钟 | `/blog-stats/rollup` |
-| [邮件次日续发](.github/workflows/email-drain.yml) | 每天北京时间 00:05（UTC 16:05） | `/api/cron/drain` |
+## 选择一个调度器
 
-## 定时器
+- **GitHub Actions**：在本仓库 **Settings → Secrets and variables → Actions → Repository secrets** 设置 `SITE_URL`（正式站点的 HTTPS 源地址，不带路径或查询参数）和 `CRON_SECRET`（至少 16 字符，与生产端的统计接口配置一致）。启用默认分支上的[文章统计工作流](.github/workflows/post-stats-rollup.yml)。可在 [Actions](https://github.com/cnxcdn/Auto/actions/workflows/post-stats-rollup.yml) 里选择默认分支手动验证一次。
+- **宝塔**：按[宝塔面板说明](bt/README.md)把[脚本源码](bt/run.sh)粘贴到「计划任务 → Shell 脚本」，每 5 分钟执行，无需终端。
 
-1. 在 **本仓库 → Settings → Secrets and variables → Actions → Repository secrets** 配置 `SITE_URL`（正式站点的 HTTPS 源地址，如 `https://blog.example.com`，不带路径或查询参数）和 `CRON_SECRET`（至少 16 字符，与生产端同名值一致）。仅授予可信维护者写权限。
-2. 将这两个工作流提交到本仓库**默认分支**并启用 Actions。打开 [Actions](https://github.com/cnxcdn/Auto/actions)，按需要选择任务，在默认分支点 **Run workflow** 验证。仅需要其中一个任务时，在另一个任务的 **… → Disable workflow** 中停用它。手动运行邮件任务会实际尝试续发待投递的邮件。
+同一站点只能有**一个活跃的统计调度器**。切换时先停用旧任务，等其正在运行或排队的任务结束，至少留出 65 秒再启用新任务。两边的锁不共享。
 
 ## 验收与排障
 
-- **文章统计：** `published` 表示发布了快照。观察日志的 `through`（排他的截止时间，Unix 毫秒）和 `through_utc` 是否推进，再查正式站点 `/blog-stats/totals?ids=<真实文章实例ID>`。公共查询可能短暂命中旧缓存。`pending`、`cleaning` 交给下一轮，`idle`、`settling` 不表示失败。定时与手动触发串行，同一工作流前一轮刚结束不足 65 秒会跳过；不要立即重试或使用 **Re-run jobs** 补跑。
-- **邮件：** 日志只显示处理的队列任务数 `drained`，不是投递邮件数；`0` 表示没有处理任务。投递明细、失败原因及剩余配额请在博客后台和生产函数日志检查，不会写入公开运行记录。
-- **401 / 503：** 401 先核对正式域名和两端的密钥是否一致；503 检查生产端配置，统计任务还需核对 KV 绑定。跳转、404、意外 HTML 或网络超时都不算成功；工作流不跟随跳转、不自动重发。不要公开响应正文或令牌。
-- **未触发或迁移：** 检查默认分支、仓库是否公开、Actions 和相应工作流是否启用。[GitHub 定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)可能排队；公开仓库连续 60 天无活动时会被停用，可在 Actions 中重新启用。标准 runner 的使用以 [GitHub 计费规则](https://docs.github.com/en/billing/concepts/product-billing/github-actions)及 [Actions 使用条款](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions)为准。
+- `published` 表示发布了快照。观察 `through_utc` 是否推进，再查正式站点的 `/blog-stats/totals?ids=<真实文章实例ID>`；公共查询可能短暂命中旧缓存。`pending`、`cleaning` 交给下一轮，`idle`、`settling` 不表示失败。
+- `401` 核对正式域名和两端密钥；`503` 检查生产函数配置、KV 绑定和日志。跳转、意外 HTML 或超时不算成功。不要公开响应正文或密钥，也不要马上重跑结果不明的任务。
+- GitHub 一直未触发时，检查仓库是否公开、文件是否在默认分支、Actions 与工作流是否启用。[GitHub 的定时事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)可能延迟或丢弃；公开仓库连续 60 天无活动也可能被停用。需要自行控制调度时间时，可切到宝塔，不要双开。
 
 ## 离线测试
 
-在本仓库根目录运行 `node --test tests/schedulers.test.mjs`（Node.js 20+）。测试使用模拟的 GitHub 历史、HTTP 端点与密钥，不联网、不触发生产任务。安装 Bash 和 `jq` 可执行全部脚本用例；不需要登录 GitHub 或安装 npm 依赖。
+在仓库根目录运行 `node --test tests/schedulers.test.mjs bt/tests/run.test.mjs`（Node.js 20+）。测试使用模拟 GitHub 历史和本机 HTTPS 接口，不触发生产。GitHub 工作流测试需要 Bash 和 jq；宝塔脚本测试需要 POSIX Shell、Python 3 和 OpenSSL。
