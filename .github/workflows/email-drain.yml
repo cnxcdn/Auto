@@ -1,0 +1,45 @@
+name: 邮件次日续发
+
+on:
+  schedule:
+    - cron: '5 16 * * *' # 北京时间 00:05，邮箱日额度重置后运行。
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: production-blog-email-drain
+  cancel-in-progress: false
+
+jobs:
+  drain:
+    if: github.event.repository.private == false && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: 调用生产邮件续发接口
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SITE_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ || ${#CRON_SECRET} -lt 16 || "$CRON_SECRET" == *$'\n'* || "$CRON_SECRET" == *$'\r'* ]]; then
+            echo '::error::请配置正式 HTTPS 源地址 SITE_URL 和至少 16 字符的 CRON_SECRET。'
+            exit 1
+          fi
+          reply="$RUNNER_TEMP/email-drain-response.json"
+          if ! status=$(curl --disable --proto '=https' --silent --connect-timeout 8 --max-time 600 \
+            --request POST --header "Authorization: Bearer $CRON_SECRET" \
+            --output "$reply" --write-out '%{http_code}' "${SITE_URL%/}/api/cron/drain"); then
+            echo '::error::未能确认续发结果；请先检查生产函数日志，不要立即重试。'
+            exit 1
+          fi
+          if [[ "$status" != 200 ]]; then
+            echo "::error::邮件续发返回 HTTP $status，请检查正式域名、生产密钥和函数日志。"
+            exit 1
+          fi
+          # The full result belongs in the blog's admin UI, never in this public log.
+          if ! jq -cse 'select(length == 1) | .[0].data.drained | select(type == "number" and . >= 0 and . == floor) | {drained: .}' "$reply" 2>/dev/null; then
+            echo '::error::未收到预期的邮件续发 JSON，请检查接口路由。'
+            exit 1
+          fi

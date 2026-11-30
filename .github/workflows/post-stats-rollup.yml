@@ -1,0 +1,78 @@
+name: 文章统计汇总
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+# Only read this scheduler's run times; no checkout, PAT, or access to the blog repository.
+permissions:
+  actions: read
+concurrency:
+  group: production-blog-stats-rollup
+  cancel-in-progress: false
+
+jobs:
+  rollup:
+    if: github.event.repository.private == false && github.ref_name == github.event.repository.default_branch && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: 避免积压或手动触发导致连续汇总
+        id: spacing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Different runners can reach different KV replicas. Skip close runs, don't sleep or retry.
+          for tool in gh jq curl; do
+            command -v "$tool" >/dev/null || { echo "::error::runner 缺少 $tool；请使用标准 ubuntu-latest。"; exit 1; }
+          done
+          workflow="${GITHUB_WORKFLOW_REF%%@*}"
+          if ! last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/${workflow##*/}/runs?status=completed&per_page=30" 2>/dev/null |
+            jq -er '.workflow_runs | arrays | (map(.updated_at | fromdateiso8601) | max // 0)' 2>/dev/null); then
+            echo '::error::无法读取本工作流的运行时间，未调用生产接口。请检查 Actions 读取权限。'
+            exit 1
+          fi
+          if (( $(date +%s) - last < 65 )); then
+            echo '距离上一轮结束不足 65 秒；由下一轮处理。'
+          else
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 调用生产统计汇总接口
+        if: steps.spacing.outputs.ready == 'true'
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SITE_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ || ${#CRON_SECRET} -lt 16 || "$CRON_SECRET" == *$'\n'* || "$CRON_SECRET" == *$'\r'* ]]; then
+            echo '::error::请在此调度仓库设置 SITE_URL（正式站点的 HTTPS 源地址）和 CRON_SECRET（至少 16 字符）。'
+            exit 1
+          fi
+          # No redirects, retries, verbose headers, or raw response bodies in public logs.
+          reply="$RUNNER_TEMP/blog-stats-response.json"
+          if ! status=$(curl --disable --proto '=https' --silent --connect-timeout 8 --max-time 45 --max-filesize 32768 \
+            --request POST --header "Authorization: Bearer $CRON_SECRET" \
+            --output "$reply" --write-out '%{http_code}' "${SITE_URL%/}/blog-stats/rollup"); then
+            echo '::error::未确认汇总结果。请检查网络、超时和函数日志，不要立即重试。'
+            exit 1
+          fi
+          case "$status" in
+            200) ;;
+            401) echo '::error::HTTP 401：检查调度仓的 CRON_SECRET 与生产值，以及正式域名。'; exit 1 ;;
+            503) echo '::error::HTTP 503：检查生产 Edge Functions 的密钥、KV 绑定和函数日志。'; exit 1 ;;
+            *) echo "::error::HTTP $status：请核对正式域名、路由和函数日志。"; exit 1 ;;
+          esac
+          if ! jq -cse '
+            select(length == 1) | .[0]
+            | select((.status | IN("published", "pending", "cleaning", "idle", "settling"))
+                and (.through | type == "number" and . >= 0 and . <= 9999999999999 and . == floor))
+            | {status, through, through_utc: (if .through > 0 then (.through / 1000 | floor | todateiso8601) else null end)}
+          ' "$reply" 2>/dev/null; then
+            echo '::error::未收到预期的汇总 JSON，请检查站点路由。'
+            exit 1
+          fi
