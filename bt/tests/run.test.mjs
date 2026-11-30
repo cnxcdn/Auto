@@ -152,9 +152,16 @@ with open(sys.argv[1], 'ab') as locked:
         args = [runScript, task, path];
         input = '';
       } else if (wrapper) {
-        // The panel writes the pasted shell to a generated task file and appends its own log footer.
         const jobFile = join(dir, 'bt-generated-job');
-        writeFileSync(jobFile, `${input}\nprintf '★ Successful (argc=%s)\\n' "$#"\n`, { mode: 0o700 });
+        // Model the mismatched quoted delimiter in the reported log, not a dependency on panel internals.
+        const saved = input.trimEnd().replace(/<<('[A-Za-z_]\w*')/g, '<<"$1"');
+        writeFileSync(jobFile, [
+          '#!/bin/sh',
+          'btpython() { printf "%s\\n" "[panel] log analyzer ran"; }',
+          saved,
+          'btpython /www/server/panel/script/log_task_analyzer.py /www/server/cron/123abc.log',
+          'printf "★ Successful (argc=%s)\\n" "$#"', '',
+        ].join('\n'), { mode: 0o700 });
         args = [jobFile, ...panelArgs];
         input = '';
       }
@@ -192,6 +199,13 @@ test('pasting the default script into /bin/sh -s preflights without network acce
   assert.deepEqual(readdirSync(f.state), []);
 });
 
+test('a saved panel job runs its appended log analyzer as shell after a successful preflight', options, async t => {
+  const f = await fixture(t);
+  const log = await f.run('check', { wrapper: true });
+  assert.match(log, /\[check\] 本地配置和运行环境检查通过；未调用生产接口。\n\[panel\] log analyzer ran\n★ Successful/);
+  assert.equal(f.connections(), 0);
+});
+
 test('panel preflight ignores wrapper arguments, including help, task and config overrides', options, async t => {
   const f = await fixture(t);
   for (const wrapper of [false, true]) {
@@ -216,7 +230,7 @@ test('failed preflight aborts the pasted shell before an unconditional success f
   const f = await fixture(t);
   const log = await f.run('check', { wrapper: true, panelArgs: ['start'], path: join(f.dir, 'missing', 'cron.conf'), ok: false });
   assert.match(log, /\[check\] 错误：配置目录不存在/);
-  assert.doesNotMatch(log, /Successful|检查通过/);
+  assert.doesNotMatch(log, /log analyzer ran|Successful|检查通过/);
   assert.match(await f.run('wrong', { wrapper: true, ok: false }), /错误：.*PANEL_TASK/);
   assert.equal(f.connections(), 0);
 });
