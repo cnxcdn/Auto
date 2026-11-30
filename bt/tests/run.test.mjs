@@ -1,244 +1,309 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
-  accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  accessSync, chmodSync, constants, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const shell = '/bin/sh';
 const runScript = fileURLToPath(new URL('../run.sh', import.meta.url));
-const secret = String.raw`fixture-$NOT_EXPANDED#\"'=just-for-tests`;
-const sentinel = 'private-response-sentinel';
-const validConfig = `SITE_URL=https://blog.example.com/\nCRON_SECRET=${secret}\n`;
+const taskLine = /^PANEL_TASK=check$/m;
+const configLine = /^PANEL_CONFIG=\/etc\/auto-bt\/cron\.conf$/m;
+const secretMarker = 'fixture-secret-sentinel';
+const secret = String.raw`${secretMarker}-$NOT_EXPANDED#\"'=just-for-tests`;
+const privateBody = 'private-response-sentinel';
+const statsRoute = '/blog-stats/rollup';
+const mailRoute = '/api/cron/drain';
+const through = 1735689600000;
+const statsBody = (status = 'published', value = through) => JSON.stringify({ status, through: value, private: privateBody });
+const mailBody = (drained = 0) => JSON.stringify({ data: { drained, private: privateBody } });
 
 function executable(name) {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     try {
-      const path = resolve(dir, name);
-      accessSync(path, constants.X_OK);
-      return realpathSync(path);
+      const file = resolve(dir, name);
+      accessSync(file, constants.X_OK);
+      return realpathSync(file);
     } catch { /* Try the next entry. */ }
   }
 }
 
-const bash = executable('bash');
-const tools = Object.fromEntries(['date', 'jq', 'stat', 'mkdir', 'mktemp', 'rm', 'touch']
-  .map(name => [name, executable(name)]));
-const flock = executable('flock'), python = executable('python3');
-const skip = (process.platform === 'win32' || !bash || Object.values(tools).some(path => !path) || (!flock && !python))
-  && 'requires Bash, jq, Unix core utilities, and flock or Python 3';
+const openssl = executable('openssl');
+const python = executable('python3');
+const skip = (process.platform === 'win32' || !openssl || !python) && 'requires a POSIX shell, OpenSSL, and Python 3';
+const options = { skip, timeout: 30_000 };
+const quote = value => `'${value.replaceAll("'", `'"'"'`)}'`;
 
-function fixture(t) {
+function processResult(command, args, { cwd, env, input }) {
+  return new Promise((resolveResult, reject) => {
+    const child = spawn(command, args, { cwd, env, detached: true });
+    let stdout = '', stderr = '', timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      // Kill only this invocation's group, including its shell/Python children.
+      if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already finished. */ }
+      }
+    }, 7000);
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (timedOut) reject(new Error('Timed out waiting for the local panel invocation'));
+      else resolveResult({ code, signal, log: (stdout + stderr).trim() });
+    });
+    child.stdin.end(input);
+  });
+}
+
+async function fixture(t) {
   const root = realpathSync(tmpdir());
-  const dir = mkdtempSync(join(root, 'auto bt-test-'));
-  t.after(() => {
+  // Exercise both spaces and shell quoting in the panel config path.
+  const prefix = "auto bt's panel-test-";
+  const dir = mkdtempSync(join(root, prefix));
+  let server;
+  t.after(async () => {
+    if (server?.listening) await new Promise(resolveClose => {
+      server.close(resolveClose);
+      server.closeAllConnections();
+    });
     assert.equal(realpathSync(dir), dir);
     assert.equal(dirname(dir), root);
-    assert.ok(basename(dir).startsWith('auto bt-test-'));
+    assert.ok(basename(dir).startsWith(prefix));
     rmSync(dir, { recursive: true });
   });
   chmodSync(dir, 0o700);
-  const bin = join(dir, 'bin'), config = join(dir, 'cron.conf'), state = join(dir, 'state');
-  const files = Object.fromEntries(['ARGS', 'AUTH', 'CHILD_ENV', 'CALLS'].map(name => [name, join(dir, name)]));
-  mkdirSync(bin, { mode: 0o700 });
+  const config = join(dir, 'cron.conf'), state = join(dir, 'state');
+  const cert = join(dir, 'cert.pem'), key = join(dir, 'key.pem'), opensslConfig = join(dir, 'openssl.conf');
+  writeFileSync(opensslConfig, `[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = v3
+[dn]
+CN = BaoTa-Loopback-Test
+[v3]
+subjectAltName = IP:127.0.0.1
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+`, { mode: 0o600 });
+  const localEnv = { PATH: process.env.PATH, HOME: dir, LC_ALL: 'C' };
+  const generated = spawnSync(openssl, [
+    'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-sha256', '-days', '1',
+    '-config', opensslConfig, '-keyout', key, '-out', cert,
+  ], { cwd: dir, env: localEnv, timeout: 10_000, encoding: 'utf8' });
+  assert.ifError(generated.error);
+  assert.equal(generated.status, 0, generated.stderr);
+
+  const requests = [];
+  let connections = 0;
+  let reply = {};
+  server = createServer({ cert: readFileSync(cert), key: readFileSync(key) }, (req, res) => {
+    requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization });
+    req.resume();
+    if (reply.disconnect) {
+      req.socket.destroy();
+      return;
+    }
+    const body = reply.body ?? (req.url === statsRoute ? statsBody() : mailBody());
+    res.writeHead(reply.status ?? 200, {
+      'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...reply.headers,
+    });
+    res.end(body);
+  });
+  server.on('connection', () => { connections++; });
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolveListen);
+  });
+  const origin = `https://127.0.0.1:${server.address().port}`;
+  const validConfig = `# Literal configuration, never shell source\nSITE_URL=${origin}/\nCRON_SECRET=${secret}\n`;
   const putConfig = (contents = validConfig) => writeFileSync(config, contents, { mode: 0o600 });
   putConfig();
-  for (const [name, path] of Object.entries(tools)) symlinkSync(path, join(bin, name));
-  if (flock) {
-    symlinkSync(flock, join(bin, 'flock'));
-  } else {
-    // macOS has no flock CLI by default. Exercise a real BSD file lock on FD 9.
-    symlinkSync(python, join(bin, 'python3'));
-    writeFileSync(join(bin, 'flock'), `#!/usr/bin/env python3
-import fcntl, sys
-assert sys.argv[1:4] == ['-n', '-E', '75']
-try:
-    fcntl.flock(int(sys.argv[4]), fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(75)
-`, { mode: 0o700 });
-  }
-  // PATH contains this HTTP stub only: the test cannot call the real site.
-  writeFileSync(join(bin, 'curl'), `#!/bin/sh
-set -eu
-if [ "$1:$2" = '--disable:--version' ]; then
-  printf 'curl %s (fixture)\\n' "$FIXTURE_VERSION"
-  exit 0
-fi
-printf x >> "$CALLS"
-printf '%s\\0' "$@" > "$ARGS"
-IFS= read -r auth
-printf '%s' "$auth" > "$AUTH"
-printf '%s' "\${cron_secret-unset}" > "$CHILD_ENV"
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = --output ]; then
-    shift
-    printf '%s' "$FIXTURE_BODY" > "$1"
-  fi
-  shift
-done
-printf '%s' "$FIXTURE_HTTP"
-exit "$FIXTURE_EXIT"
-`, { mode: 0o700 });
-  const env = { PATH: bin, HOME: dir, ...files, cron_secret: 'inherited-not-the-token' };
-  function run(task, {
-    body = '', http = '200', exit = '0', version = '8.7.1', expected = 0, holdLock = false, path = config,
-  } = {}) {
-    for (const file of Object.values(files)) writeFileSync(file, '', { mode: 0o600 });
-    const args = holdLock
-      ? ['-c', `exec 9>>"$1/$2.lock"
-flock -n -E 75 9 || exit 90
-"$3" "$4" "$2" "$5"
-rc=$?
-exit "$rc"
-`, 'hold-lock', state, task, bash, runScript, path]
-      : [runScript, task, path];
-    const r = spawnSync(bash, args, {
-      cwd: dir, env: { ...env, FIXTURE_BODY: body, FIXTURE_HTTP: http, FIXTURE_EXIT: exit, FIXTURE_VERSION: version },
-      encoding: 'utf8', timeout: 5000,
-    });
-    assert.ifError(r.error);
-    const log = (r.stdout + r.stderr).trim();
-    assert.ok(!log.includes(secret) && !log.includes(sentinel), 'log leaks a secret or raw body');
-    assert.equal(r.status, expected, log);
-    return log;
-  }
+
+  const source = readFileSync(runScript, 'utf8');
+  assert.match(source, taskLine);
+  assert.match(source, configLine);
+  const holdLock = `import fcntl, subprocess, sys
+with open(sys.argv[1], 'ab') as locked:
+    fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    sys.exit(subprocess.call(sys.argv[2:]))`;
+  const timestamp = join(state, 'stats.last');
   return {
-    dir, config, state, putConfig, run,
-    args: () => readFileSync(files.ARGS, 'utf8').split('\0').filter(Boolean),
-    auth: () => readFileSync(files.AUTH, 'utf8'),
-    childEnv: () => readFileSync(files.CHILD_ENV, 'utf8'),
-    calls: () => readFileSync(files.CALLS, 'utf8').length,
-    ageStats() {
-      const ago = new Date(Date.now() - 66_000);
-      utimesSync(join(state, 'stats.last'), ago, ago);
+    config, dir, state, origin, validConfig, putConfig, requests,
+    connections: () => connections,
+    respond: value => { reply = value; },
+    ageStats(seconds = 66) {
+      const ago = new Date(Date.now() - seconds * 1000);
+      utimesSync(timestamp, ago, ago);
+    },
+    async run(task = 'check', { path = config, ok = true, trust = true, heldLock, legacy = false } = {}) {
+      assert.ok(['check', 'stats', 'mail'].includes(task));
+      const args = legacy ? [runScript, task, path] : ['-s'];
+      const input = legacy ? '' : source
+        .replace(taskLine, `PANEL_TASK=${task}`)
+        .replace(configLine, () => `PANEL_CONFIG=${quote(path)}`);
+      const env = {
+        ...localEnv, ...(trust ? { SSL_CERT_FILE: cert } : {}),
+        SSL_CERT_DIR: join(dir, 'no-ca-directory'),
+      };
+      const result = await processResult(heldLock ? python : shell,
+        heldLock ? ['-c', holdLock, join(state, `${heldLock}.lock`), shell, ...args] : args,
+        { cwd: dir, env, input });
+      assert.ok(!result.log.includes(secretMarker) && !result.log.includes(privateBody), 'logs exposed a secret or raw response');
+      assert.equal(result.signal, null, result.log);
+      assert.equal(result.code === 0, ok, result.log);
+      return result.log;
     },
   };
 }
 
-function payload(log) { return JSON.parse(log.slice(log.indexOf('{'))); }
+function summary(log) {
+  const lines = log.split('\n').filter(line => line.includes('{'));
+  assert.equal(lines.length, 1, log);
+  return JSON.parse(lines[0].slice(lines[0].indexOf('{')));
+}
 
-test('check validates configuration and never performs a network request', { skip }, t => {
-  const f = fixture(t);
-  assert.match(f.run('check'), /未调用生产接口/);
-  assert.equal(f.calls(), 0);
+function assertPost(f, before, path) {
+  assert.deepEqual(f.requests.slice(before), [{ method: 'POST', path, authorization: `Bearer ${secret}` }]);
+}
+
+test('pasting the default script into /bin/sh -s preflights without network access', options, async t => {
+  const f = await fixture(t);
+  chmodSync(f.config, 0o400);
+  assert.match(await f.run(), /未调用生产接口/);
+  assert.equal(f.connections(), 0);
   assert.equal(statSync(f.state).mode & 0o777, 0o700);
   assert.deepEqual(readdirSync(f.state), []);
 });
 
-test('curl versions without the secure header option fail before the POST', { skip }, t => {
-  const f = fixture(t);
-  for (const version of ['7.29.0', '7.54.1']) {
-    assert.match(f.run('stats', { version, expected: 1 }), /curl 7\.55\.0/);
-    assert.equal(f.calls(), 0);
-  }
-  assert.match(f.run('check', { version: '7.55.0' }), /检查通过/);
-  assert.equal(f.calls(), 0);
-});
-
-test('invalid or non-private configuration fails before the POST', { skip }, t => {
-  const f = fixture(t);
-  chmodSync(f.config, 0o644);
-  assert.match(f.run('stats', { expected: 1 }), /0600/);
-  assert.equal(f.calls(), 0);
-  chmodSync(f.config, 0o600);
-  chmodSync(f.dir, 0o755);
-  assert.match(f.run('stats', { expected: 1 }), /0700/);
-  assert.equal(f.calls(), 0);
-  chmodSync(f.dir, 0o700);
-  for (const [contents, error] of [
-    [validConfig.replace('https:', 'http:'), /HTTPS/],
-    [validConfig.replace('example.com/', 'example.com/path'), /HTTPS/],
-    [validConfig.replace(secret, 'REPLACE_ME'), /至少 16/],
-    [validConfig.replace(secret, `${secret}\t`), /控制字符/],
-    [validConfig.replaceAll('\n', '\r\n'), /Unix/],
-    [`${validConfig}SITE_URL=https://example.com\n`, /重复/],
-    [`${validConfig}EXTRA=unexpected\n`, /配置只支持/],
-  ]) {
-    f.putConfig(contents);
-    assert.match(f.run('stats', { expected: 1 }), error);
-    assert.equal(f.calls(), 0);
-  }
-});
-
-test('stats uses one authenticated HTTPS POST and exposes only the result summary', { skip }, t => {
-  const f = fixture(t);
-  const through = 1735689600000;
+test('panel stats sends one authenticated HTTPS POST per run and emits only its summary', options, async t => {
+  const f = await fixture(t);
   for (const status of ['published', 'pending', 'cleaning', 'settling', 'idle']) {
-    const value = status === 'pending' ? 0 : through;
-    const log = f.run('stats', { body: JSON.stringify({ status, through: value, private: sentinel }) });
-    assert.deepEqual(payload(log), { status, through: value, through_utc: value ? '2025-01-01T00:00:00Z' : null });
-    assert.equal(f.calls(), 1);
+    const value = status === 'pending' ? 0 : through + 999;
+    f.respond({ body: statsBody(status, value) });
+    const before = f.requests.length;
+    assert.deepEqual(summary(await f.run('stats')), {
+      status, through: value, through_utc: value ? '2025-01-01T00:00:00Z' : null,
+    });
+    assertPost(f, before, statsRoute);
     f.ageStats();
   }
-  const args = f.args();
-  assert.equal(args[0], '--disable');
-  assert.equal(args[args.indexOf('--request') + 1], 'POST');
-  assert.equal(args[args.indexOf('--proto') + 1], '=https');
-  assert.equal(args[args.indexOf('--header') + 1], '@-');
-  assert.equal(args[args.indexOf('--max-time') + 1], '45');
-  assert.equal(args.at(-1), 'https://blog.example.com/blog-stats/rollup');
-  assert.ok(!args.some(arg => arg.includes(secret) || ['--location', '-L', '--retry', '--verbose', '-v', '-k', '--insecure'].includes(arg)));
-  assert.equal(f.auth(), `Authorization: Bearer ${secret}`);
-  assert.equal(f.childEnv(), 'unset');
   assert.deepEqual(readdirSync(f.state).sort(), ['stats.last', 'stats.lock']);
 });
 
-test('mail calls its own endpoint and reports only drained', { skip }, t => {
-  const f = fixture(t);
-  for (const drained of [0, 2]) {
-    const body = JSON.stringify({ data: { drained, private: sentinel } });
-    assert.deepEqual(payload(f.run('mail', { body })), { drained });
-    assert.equal(f.calls(), 1);
-    const args = f.args();
-    assert.equal(args[args.indexOf('--request') + 1], 'POST');
-    assert.equal(args[args.indexOf('--max-time') + 1], '600');
-    assert.equal(args.at(-1), 'https://blog.example.com/api/cron/drain');
+test('panel mail and legacy file arguments both use the mail endpoint and emit only drained', options, async t => {
+  const f = await fixture(t);
+  for (const [drained, legacy] of [[0, false], [2, true]]) {
+    f.respond({ body: mailBody(drained) });
+    const before = f.requests.length;
+    assert.deepEqual(summary(await f.run('mail', { legacy })), { drained });
+    assertPost(f, before, mailRoute);
   }
   assert.deepEqual(readdirSync(f.state), ['mail.lock']);
 });
 
-test('redirects, HTTP errors, timeouts, and unexpected bodies fail without retry or response leaks', { skip }, t => {
-  const f = fixture(t);
-  for (const http of ['302', '401', '503']) {
-    assert.match(f.run('mail', { http, body: sentinel, expected: 1 }), new RegExp(`HTTP ${http}`));
-    assert.equal(f.calls(), 1);
+test('redirects and HTTP errors report status without following or retrying', options, async t => {
+  const f = await fixture(t);
+  const raw = JSON.stringify({ detail: privateBody, authorization: secret });
+  for (const status of [302, 401, 503]) {
+    f.respond({ status, body: raw, headers: { Location: `${f.origin}/must-not-follow` } });
+    const before = f.requests.length;
+    assert.match(await f.run('mail', { ok: false }), new RegExp(`HTTP\\s+${status}\\b`));
+    assertPost(f, before, mailRoute);
   }
-  assert.match(f.run('mail', { exit: '28', body: sentinel, expected: 1 }), /curl 退出码 28/);
-  assert.equal(f.calls(), 1);
-  for (const body of ['<html>not JSON</html>', '{}', '{"data":{"drained":-1}}', '{"data":{"drained":1}} {}']) {
-    assert.match(f.run('mail', { body, expected: 1 }), /未收到预期的 JSON/);
-    assert.equal(f.calls(), 1);
-  }
-  for (const body of ['{"status":"unknown","through":0}', '{"status":"published","through":-1}', '{"status":"idle","through":"0"}']) {
-    assert.match(f.run('stats', { body, expected: 1 }), /未收到预期的 JSON/);
-    assert.equal(f.calls(), 1);
-    f.ageStats();
-  }
-  assert.deepEqual(readdirSync(f.state).sort(), ['mail.lock', 'stats.last', 'stats.lock']);
 });
 
-test('same-task locks skip a concurrent execution and release after the caller exits', { skip }, t => {
-  const f = fixture(t);
-  f.run('check');
+test('malformed bodies and invalid stats or mail schemas fail without logging the response', options, async t => {
+  const f = await fixture(t);
+  for (const [task, path, body] of [
+    ['mail', mailRoute, `<html>${privateBody}</html>`],
+    ['mail', mailRoute, mailBody(-1)],
+    ['mail', mailRoute, mailBody(true)],
+    ['stats', statsRoute, statsBody('unknown', 0)],
+    ['stats', statsRoute, statsBody('published', '0')],
+  ]) {
+    f.respond({ body });
+    const before = f.requests.length;
+    assert.match(await f.run(task, { ok: false }), /JSON/);
+    assertPost(f, before, path);
+    if (task === 'stats') f.ageStats();
+  }
+});
+
+test('a truncated stats response fails even if its received bytes form valid JSON', options, async t => {
+  const f = await fixture(t);
+  const body = statsBody();
+  f.respond({ body, headers: { 'Content-Length': Buffer.byteLength(body) + 10, Connection: 'close' } });
+  await f.run('stats', { ok: false });
+  assertPost(f, 0, statsRoute);
+});
+
+test('the production client refuses an untrusted TLS certificate before sending an HTTP request', options, async t => {
+  const f = await fixture(t);
+  assert.match(await f.run('mail', { trust: false, ok: false }), /TLS/);
+  assert.equal(f.connections(), 1);
+  assert.deepEqual(f.requests, []);
+});
+
+test('real task locks skip a contending invocation but do not block the other task', options, async t => {
+  const f = await fixture(t);
+  await f.run();
   for (const task of ['stats', 'mail']) {
-    assert.match(f.run(task, { holdLock: true }), /上一轮仍在运行/);
-    assert.equal(f.calls(), 0);
+    assert.match(await f.run(task, { heldLock: task }), /上一轮仍在运行/);
+    assert.equal(f.connections(), 0);
   }
-  f.run('mail', { body: '{"data":{"drained":0}}' });
-  assert.equal(f.calls(), 1);
+  await f.run('mail', { heldLock: 'stats' });
+  assertPost(f, 0, mailRoute);
+  await f.run('stats');
+  assertPost(f, 1, statsRoute);
 });
 
-test('stats enforces its 65-second gap even after an unconfirmed attempt', { skip }, t => {
-  const f = fixture(t);
-  f.run('stats', { exit: '28', expected: 1 });
-  assert.equal(f.calls(), 1);
-  assert.match(f.run('stats'), /不足 65 秒/);
-  assert.equal(f.calls(), 0);
+test('stats does not retry a dropped connection and enforces the 65-second cooldown', options, async t => {
+  const f = await fixture(t);
+  f.respond({ disconnect: true });
+  assert.match(await f.run('stats', { ok: false }), /无法确认生产接口结果/);
+  assertPost(f, 0, statsRoute);
+  assert.equal(f.connections(), 1);
+  f.respond({ body: statsBody() });
+  f.ageStats(60);
+  assert.match(await f.run('stats'), /不足 65 秒/);
+  assert.equal(f.connections(), 1);
   f.ageStats();
-  f.run('stats', { body: '{"status":"idle","through":0}' });
-  assert.equal(f.calls(), 1);
+  assert.deepEqual(summary(await f.run('stats')), { status: 'published', through, through_utc: '2025-01-01T00:00:00Z' });
+  assertPost(f, 1, statsRoute);
+});
+
+test('missing, insecure, or invalid configs fail before opening a connection', options, async t => {
+  const f = await fixture(t);
+  await f.run('stats', { path: join(f.dir, 'missing.conf'), ok: false });
+  const link = join(f.dir, 'linked.conf');
+  symlinkSync(f.config, link);
+  await f.run('stats', { path: link, ok: false });
+  chmodSync(f.config, 0o644);
+  await f.run('stats', { ok: false });
+  chmodSync(f.config, 0o600);
+  chmodSync(f.dir, 0o755);
+  await f.run('stats', { ok: false });
+  chmodSync(f.dir, 0o700);
+  for (const config of [
+    f.validConfig.replace('https:', 'http:'),
+    f.validConfig.replace(`${f.origin}/`, `${f.origin}/path`),
+    f.validConfig.replace(secret, 'REPLACE_ME'),
+    f.validConfig.replace(secret, `${secret}\t`),
+    f.validConfig.replaceAll('\n', '\r\n'),
+    `${f.validConfig}SITE_URL=${f.origin}\n`,
+  ]) {
+    f.putConfig(config);
+    await f.run('stats', { ok: false });
+  }
+  assert.equal(f.connections(), 0);
 });

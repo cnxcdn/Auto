@@ -1,4 +1,4 @@
-# 复制到 /etc/auto-bt/cron.conf 后编辑；此模板不存放真实密钥。
+# 在宝塔「文件」中创建权限为 600 的 /etc/auto-bt/cron.conf，将本模板粘贴进去并替换两项示例值。
 # 按字面读取，不要加 export、引号或行尾注释。请保留 LF 换行。
 SITE_URL=https://blog.example.com
 CRON_SECRET=REPLACE_ME

@@ -1,163 +1,223 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# 宝塔计划任务 → Shell 脚本：将本文件全文粘贴到内容框。
+# check = 本地预检（不联网）；stats = 文章统计；mail = 邮件续发。
+PANEL_TASK=check
+PANEL_CONFIG=/etc/auto-bt/cron.conf
+
 set +x
-set +a
-set -euo pipefail
-umask 077
-export LC_ALL=C
-
-usage() {
-  printf '用法: %s {check|stats|mail} [配置文件绝对路径]\n' "$0"
-  printf '默认配置: /etc/auto-bt/cron.conf；check 不调用生产接口。\n'
-}
-
-if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
-  usage
-  exit 0
-fi
-if (( $# < 1 || $# > 2 )); then
-  usage >&2
-  exit 2
-fi
-task=$1
-case "$task" in
-  check|stats|mail) ;;
-  *) usage >&2; exit 2 ;;
-esac
-
-log() {
-  local timestamp
-  timestamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null) || timestamp='UTC 时间不可用'
-  printf '[%s] [%s] %s\n' "$timestamp" "$task" "$*"
-}
-fail() { log "错误：$*" >&2; exit 1; }
-
-for tool in date curl jq flock stat mkdir mktemp rm touch; do
-  command -v "$tool" >/dev/null || fail "缺少 $tool，请先安装运行依赖。"
-done
-
-# Older curl does not support reading --header @- and may silently omit authorization.
-curl_version=$(curl --disable --version 2>/dev/null) || fail '无法读取 curl 版本。'
-if ! [[ $curl_version =~ ^curl[[:blank:]]+([0-9]{1,3})\.([0-9]{1,3})\. ]] ||
-  (( 10#${BASH_REMATCH[1]} < 7 || (10#${BASH_REMATCH[1]} == 7 && 10#${BASH_REMATCH[2]} < 55) )); then
-  fail '需要 curl 7.55.0 或更新版本。'
-fi
-jq -ne '0 | IN(0)' >/dev/null 2>&1 || fail '需要 jq 1.6 或更新版本。'
-
-config=${2:-/etc/auto-bt/cron.conf}
-[[ $config == /* && -f $config && ! -L $config && -r $config ]] || fail '配置必须是可读的普通文件（绝对路径，不能是符号链接）。'
-config_dir=${config%/*}
-# GNU stat on Linux; BSD stat also allows local testing on macOS.
-owner_mode() { stat -c '%a:%u' -- "$1" 2>/dev/null || stat -f '%Lp:%u' "$1" 2>/dev/null; }
-mtime() { stat -c '%Y' -- "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null; }
-[[ -d $config_dir && ! -L $config_dir && $(owner_mode "$config_dir") == "700:$EUID" ]] ||
-  fail '配置目录必须由任务运行用户拥有，且权限为 0700（不能是符号链接）。'
-case "$(owner_mode "$config")" in
-  "600:$EUID"|"400:$EUID") ;;
-  *) fail '配置文件必须由任务运行用户拥有，且权限为 0600 或 0400。' ;;
-esac
-
-# Read literal values, not shell code. Do not export the secret to child processes.
-unset site_url cron_secret line
-site_url='' cron_secret=''
-while IFS= read -r line || [[ -n $line ]]; do
-  [[ $line != *$'\r'* ]] || fail '配置文件含 CR 字符，请使用 Unix (LF) 换行。'
-  case "$line" in
-    ''|\#*) ;;
-    SITE_URL=*)
-      [[ -z $site_url ]] || fail 'SITE_URL 重复配置。'
-      site_url=${line#*=}
-      [[ -n $site_url ]] || fail 'SITE_URL 不能为空。'
-      ;;
-    CRON_SECRET=*)
-      [[ -z $cron_secret ]] || fail 'CRON_SECRET 重复配置。'
-      cron_secret=${line#*=}
-      [[ -n $cron_secret ]] || fail 'CRON_SECRET 不能为空。'
-      ;;
-    *) fail '配置只支持 SITE_URL=、CRON_SECRET=、空行及整行 # 注释。' ;;
-  esac
-done < "$config"
-unset line
-[[ $site_url =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]] || fail 'SITE_URL 必须是正式 HTTPS 源地址，不能包含路径、查询参数或引号。'
-[[ ${#cron_secret} -ge 16 && ! $cron_secret =~ [[:cntrl:]] ]] || fail 'CRON_SECRET 至少 16 字符且不能有控制字符，须与生产端一致。'
-
-state_dir="$config_dir/state"
-mkdir -p -- "$state_dir" || fail '无法创建状态目录。'
-[[ -d $state_dir && ! -L $state_dir && $(owner_mode "$state_dir") == "700:$EUID" ]] ||
-  fail '状态目录必须由任务运行用户拥有，且权限为 0700（不能是符号链接）。'
-if [[ $task == check ]]; then
-  log '本地配置和所需命令检查通过；未调用生产接口。'
-  exit 0
-fi
-
-# The lock coordinates only callers on this host that use the same config directory.
-exec 9>>"$state_dir/$task.lock" || fail '无法打开任务锁。'
-if flock -n -E 75 9; then
-  :
+if [ -x /www/server/panel/pyenv/bin/python3 ]; then
+  auto_bt_python=/www/server/panel/pyenv/bin/python3
+elif command -v python3 >/dev/null 2>&1; then
+  auto_bt_python=python3
+elif [ -x /www/server/panel/pyenv/bin/python ]; then
+  auto_bt_python=/www/server/panel/pyenv/bin/python
 else
-  lock_rc=$?
-  if [[ $lock_rc == 75 ]]; then
-    log '上一轮仍在运行，本轮跳过。'
-    exit 0
-  fi
-  fail '无法获取任务锁，请检查 util-linux flock 和目录权限。'
+  printf '%s\n' '错误：未找到宝塔或系统的 Python 3；未调用生产接口。' >&2
+  exit 1
 fi
 
-curl_args=(--disable --silent --proto '=https' --connect-timeout 8)
-if [[ $task == stats ]]; then
-  marker="$state_dir/stats.last"
-  [[ ! -L $marker ]] || fail '统计时间标记不能是符号链接。'
-  if [[ -e $marker ]]; then
-    [[ -f $marker ]] || fail '统计时间标记不是普通文件。'
-    last=$(mtime "$marker") || fail '无法读取上一轮统计时间。'
-    [[ $last =~ ^[0-9]{1,12}$ ]] || fail '上一轮统计时间无效。'
-    now=$(date +%s)
-    if (( now - 10#$last < 65 )); then
-      log '距离上一轮请求不足 65 秒，本轮跳过。'
-      exit 0
-    fi
-  fi
-  endpoint=/blog-stats/rollup
-  curl_args+=(--max-time 45 --max-filesize 32768)
-  filter='select(length == 1) | .[0]
-    | select((.status | IN("published", "pending", "cleaning", "idle", "settling"))
-        and (.through | type == "number" and . >= 0 and . <= 9999999999999 and . == floor))
-    | {status, through, through_utc: (if .through > 0 then (.through / 1000 | floor | todateiso8601) else null end)}'
-else
-  endpoint=/api/cron/drain
-  curl_args+=(--max-time 600)
-  filter='select(length == 1) | .[0].data.drained
-    | select(type == "number" and . >= 0 and . == floor) | {drained: .}'
+# Explicit arguments remain supported for existing deployments; the panel needs none.
+if [ "$#" -eq 0 ]; then
+  set -- "$PANEL_TASK" "$PANEL_CONFIG"
 fi
 
-reply=$(mktemp "$state_dir/${task}.response.XXXXXXXX") || fail '无法创建临时响应文件。'
-trap 'rm -f -- "$reply"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+"$auto_bt_python" -I -u - "$@" <<'AUTO_BT_PYTHON'
+import fcntl
+import http.client
+import json
+import os
+import re
+import signal
+import ssl
+import stat
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
 
-# Mark both the attempt and its completion (including failure), without retrying.
-if [[ $task == stats ]]; then
-  touch -- "$marker" || fail '无法记录请求时间，未调用生产接口。'
-fi
-curl_rc=0
-# Supply the header over stdin, so the secret is not in curl's command-line arguments.
-http_code=$(printf 'Authorization: Bearer %s\n' "$cron_secret" |
-  curl "${curl_args[@]}" --request POST --header '@-' --output "$reply" \
-    --write-out '%{http_code}' -- "${site_url%/}$endpoint" 2>/dev/null) || curl_rc=$?
-if [[ $task == stats ]]; then
-  touch -- "$marker" || fail '请求可能已执行，但无法更新请求时间；请先检查生产日志，不要立即重试。'
-fi
-if (( curl_rc != 0 )); then
-  fail "无法确认生产接口结果（curl 退出码 $curl_rc）；检查网络、TLS 和生产日志，不要立即重试。"
-fi
-case "$http_code" in
-  200) ;;
-  401) fail 'HTTP 401：请核对正式域名及 CRON_SECRET 是否与生产端一致。' ;;
-  503) fail 'HTTP 503：检查生产函数配置和日志；统计任务也需检查 KV 绑定。' ;;
-  [1-5][0-9][0-9]) fail "HTTP $http_code：检查正式域名、路由及生产函数日志。" ;;
-  *) fail '未得到有效的 HTTP 状态码。' ;;
-esac
 
-if ! result=$(jq -cse "$filter" "$reply" 2>/dev/null); then
-  fail '未收到预期的 JSON，请检查生产接口和路由；响应正文未输出。'
-fi
-log "$result"
+class TaskError(Exception):
+    pass
+
+
+def emit(text, stream=sys.stdout):
+    # Cron's locale may not declare UTF-8 even when the panel expects UTF-8 logs.
+    stream.buffer.write((text + '\n').encode('utf-8'))
+
+
+def log(task, text, stream=sys.stdout):
+    stamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    emit('[{}] [{}] {}'.format(stamp, task, text), stream)
+
+
+def require_private(path, kind, modes, message):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise TaskError(message) from None
+    if not kind(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in modes:
+        raise TaskError(message)
+
+
+def load_config(path):
+    if not path.is_absolute():
+        raise TaskError('配置必须使用绝对路径。')
+    require_private(path.parent, stat.S_ISDIR, (0o700,),
+                    '请在宝塔文件管理创建配置目录，设为 0700，且由任务用户拥有；不接受符号链接。')
+    require_private(path, stat.S_ISREG, (0o600, 0o400),
+                    '请在宝塔文件管理配置 cron.conf，文件须为 0600 或 0400，且由任务用户拥有；不接受符号链接。')
+    with path.open(encoding='utf-8', newline='') as file:
+        text = file.read(16385)
+    if len(text) > 16384:
+        raise TaskError('配置文件过长。')
+    if '\r' in text:
+        raise TaskError('配置文件含 CR 字符，请使用 Unix (LF) 换行。')
+    values = {}
+    for line in text.split('\n'):
+        if not line or line.startswith('#'):
+            continue
+        name, sep, value = line.partition('=')
+        if not sep or name not in ('SITE_URL', 'CRON_SECRET'):
+            raise TaskError('配置只支持 SITE_URL=、CRON_SECRET=、空行及整行 # 注释。')
+        if name in values:
+            raise TaskError('{} 重复配置。'.format(name))
+        values[name] = value
+    origin = re.fullmatch(r'https://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?/?', values.get('SITE_URL', ''))
+    if not origin or (origin[2] and not 1 <= int(origin[2]) <= 65535):
+        raise TaskError('SITE_URL 必须是正式 HTTPS 源地址，不能包含路径、查询参数或引号。')
+    key = values.get('CRON_SECRET', '')
+    if len(key) < 16 or any(ord(char) < 32 or ord(char) == 127 for char in key):
+        raise TaskError('CRON_SECRET 至少 16 字符且不能有控制字符，须与生产端一致。')
+    return origin[1], int(origin[2] or 443), key
+
+
+def state_file(directory, name):
+    path = directory / name
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise TaskError('任务状态文件不是普通文件，请检查配置目录下的 state。')
+    return path
+
+
+def deadline(_signum, _frame):
+    raise TimeoutError('HTTPS time limit exceeded')
+
+
+def post(task, host, port, key, tls):
+    route, seconds = ('/blog-stats/rollup', 45) if task == 'stats' else ('/api/cron/drain', 600)
+    client = http.client.HTTPSConnection(host, port, timeout=8, context=tls)
+    previous = signal.signal(signal.SIGALRM, deadline)
+    signal.alarm(seconds)
+    try:
+        client.connect()
+        client.sock.settimeout(seconds)
+        client.request('POST', route, body=b'', headers={
+            'Authorization': b'Bearer ' + key.encode('utf-8'),
+            'User-Agent': 'auto-bt-panel/1',
+        })
+        with client.getresponse() as response:
+            status = response.status
+            if status == 401:
+                raise TaskError('HTTP 401：请核对正式域名及 CRON_SECRET 是否与生产端一致。')
+            if status == 503:
+                raise TaskError('HTTP 503：检查生产函数配置和日志；统计任务也需检查 KV 绑定。')
+            if status != 200:
+                raise TaskError('HTTP {}：检查正式域名、路由及生产函数日志。'.format(status))
+            if task == 'stats':
+                if response.length is not None and response.length > 32768:
+                    raise TaskError('统计响应超过 32 KiB，未输出正文。')
+                data = response.read(32769)
+                if len(data) > 32768:
+                    raise TaskError('统计响应超过 32 KiB，未输出正文。')
+                if response.length not in (None, 0):
+                    raise http.client.IncompleteRead(data)
+                return data
+            return response.read()
+    except (OSError, http.client.HTTPException, ValueError):
+        raise TaskError('无法确认生产接口结果；请检查网络、TLS 和生产日志，不要立即重试。') from None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+        client.close()
+
+
+def nonnegative_int(value):
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    if type(value) is not int or value < 0:
+        raise ValueError
+    return value
+
+
+def result_summary(task, body):
+    try:
+        data = json.loads(body)
+        if task == 'mail':
+            return {'drained': nonnegative_int(data['data']['drained'])}
+        status = data['status']
+        through = nonnegative_int(data['through'])
+        if status not in ('published', 'pending', 'cleaning', 'idle', 'settling') or through > 9999999999999:
+            raise ValueError
+        stamp = datetime.fromtimestamp(through // 1000, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') if through else None
+        return {'status': status, 'through': through, 'through_utc': stamp}
+    except (TypeError, KeyError, ValueError, OverflowError, RecursionError):
+        raise TaskError('未收到预期的 JSON，请检查生产接口和路由；响应正文未输出。') from None
+
+
+def run(task, config):
+    host, port, key = load_config(config)
+    # Pass an operator-supplied CA file explicitly; some system Python builds ignore it otherwise.
+    tls = ssl.create_default_context(cafile=os.environ.get('SSL_CERT_FILE') or None)
+    state = config.parent / 'state'
+    state.mkdir(mode=0o700, exist_ok=True)
+    require_private(state, stat.S_ISDIR, (0o700,), '状态目录必须由任务用户拥有，且权限为 0700；不接受符号链接。')
+    if task == 'check':
+        log(task, '本地配置和运行环境检查通过；未调用生产接口。')
+        return
+
+    with state_file(state, task + '.lock').open('ab') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log(task, '上一轮仍在运行，本轮跳过。')
+            return
+        marker = state_file(state, 'stats.last') if task == 'stats' else None
+        if marker is not None:
+            if marker.exists() and time.time() - marker.stat().st_mtime < 65:
+                log(task, '距离上一轮请求不足 65 秒，本轮跳过。')
+                return
+            marker.touch(mode=0o600)
+        try:
+            body = post(task, host, port, key, tls)
+        finally:
+            if marker is not None:
+                try:
+                    marker.touch(mode=0o600)
+                except OSError:
+                    raise TaskError('请求可能已执行，但无法更新请求时间；请先检查生产日志，不要立即重试。') from None
+        log(task, json.dumps(result_summary(task, body), separators=(',', ':')))
+
+
+def main(args):
+    os.umask(0o077)
+    help_text = '宝塔面板请全文粘贴脚本并设置 PANEL_TASK=check、stats 或 mail。'
+    if len(args) == 1 and args[0] in ('--help', '-h'):
+        emit(help_text)
+        return 0
+    if not 1 <= len(args) <= 2 or args[0] not in ('check', 'stats', 'mail'):
+        emit(help_text, sys.stderr)
+        return 2
+    task = args[0]
+    config = Path(args[1] if len(args) == 2 else '/etc/auto-bt/cron.conf')
+    try:
+        run(task, config)
+    except TaskError as error:
+        log(task, '错误：{}'.format(error), sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        log(task, '错误：无法读取配置、初始化 TLS 或写入状态，请检查面板中的路径、权限和文件格式。', sys.stderr)
+        return 1
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
+AUTO_BT_PYTHON
