@@ -143,12 +143,21 @@ with open(sys.argv[1], 'ab') as locked:
       const ago = new Date(Date.now() - seconds * 1000);
       utimesSync(timestamp, ago, ago);
     },
-    async run(task = 'check', { path = config, ok = true, trust = true, holdStatsLock = false, legacy = false } = {}) {
-      assert.ok(['check', 'stats'].includes(task));
-      const args = legacy ? [runScript, task, path] : ['-s'];
-      const input = legacy ? '' : source
-        .replace(taskLine, `PANEL_TASK=${task}`)
-        .replace(configLine, () => `PANEL_CONFIG=${quote(path)}`);
+    async run(task = 'check', {
+      path = config, ok = true, trust = true, holdStatsLock = false, legacy = false, panelArgs = [], wrapper = false,
+    } = {}) {
+      let args = ['-s', '--', ...panelArgs];
+      let input = source.replace(taskLine, `PANEL_TASK=${task}`).replace(configLine, () => `PANEL_CONFIG=${quote(path)}`);
+      if (legacy) {
+        args = [runScript, task, path];
+        input = '';
+      } else if (wrapper) {
+        // The panel writes the pasted shell to a generated task file and appends its own log footer.
+        const jobFile = join(dir, 'bt-generated-job');
+        writeFileSync(jobFile, `${input}\nprintf '★ Successful (argc=%s)\\n' "$#"\n`, { mode: 0o700 });
+        args = [jobFile, ...panelArgs];
+        input = '';
+      }
       const env = {
         ...localEnv, ...(trust ? { SSL_CERT_FILE: cert } : {}),
         SSL_CERT_DIR: join(dir, 'no-ca-directory'),
@@ -181,6 +190,35 @@ test('pasting the default script into /bin/sh -s preflights without network acce
   assert.equal(f.connections(), 0);
   assert.equal(statSync(f.state).mode & 0o777, 0o700);
   assert.deepEqual(readdirSync(f.state), []);
+});
+
+test('panel preflight ignores wrapper arguments, including help, task and config overrides', options, async t => {
+  const f = await fixture(t);
+  for (const wrapper of [false, true]) {
+    for (const panelArgs of [['start'], ['--help'], ['stats', f.config], ['', 'meta', secretMarker]]) {
+      const log = await f.run('check', { panelArgs, wrapper });
+      assert.match(log, /\[check\] 本地配置和运行环境检查通过；未调用生产接口/);
+      if (wrapper) assert.ok(log.includes(`★ Successful (argc=${panelArgs.length})`));
+    }
+  }
+  assert.equal(f.connections(), 0);
+  assert.deepEqual(readdirSync(f.state), []);
+});
+
+test('panel stats uses the configured task and ignores a conflicting check argument', options, async t => {
+  const f = await fixture(t);
+  const log = await f.run('stats', { wrapper: true, panelArgs: ['check', '/not-the-panel-config'] });
+  assert.equal(summary(log).status, 'published');
+  assertPost(f, 0);
+});
+
+test('failed preflight aborts the pasted shell before an unconditional success footer', options, async t => {
+  const f = await fixture(t);
+  const log = await f.run('check', { wrapper: true, panelArgs: ['start'], path: join(f.dir, 'missing', 'cron.conf'), ok: false });
+  assert.match(log, /\[check\] 错误：配置目录不存在/);
+  assert.doesNotMatch(log, /Successful|检查通过/);
+  assert.match(await f.run('wrong', { wrapper: true, ok: false }), /错误：.*PANEL_TASK/);
+  assert.equal(f.connections(), 0);
 });
 
 test('panel stats sends one authenticated HTTPS POST per run and emits only its summary', options, async t => {
@@ -276,15 +314,15 @@ test('stats does not retry a dropped connection and enforces the 65-second coold
 
 test('missing, insecure, or invalid configs fail before opening a connection', options, async t => {
   const f = await fixture(t);
-  await f.run('stats', { path: join(f.dir, 'missing.conf'), ok: false });
+  assert.match(await f.run('check', { path: join(f.dir, 'missing.conf'), ok: false }), /配置文件不存在/);
   const link = join(f.dir, 'linked.conf');
   symlinkSync(f.config, link);
-  await f.run('stats', { path: link, ok: false });
+  assert.match(await f.run('check', { path: link, ok: false }), /配置文件是符号链接/);
   chmodSync(f.config, 0o644);
-  await f.run('stats', { ok: false });
+  assert.match(await f.run('check', { ok: false }), /配置文件权限为 0644，应为 0600 或 0400/);
   chmodSync(f.config, 0o600);
   chmodSync(f.dir, 0o755);
-  await f.run('stats', { ok: false });
+  assert.match(await f.run('check', { ok: false }), /配置目录权限为 0755，应为 0700/);
   chmodSync(f.dir, 0o700);
   for (const config of [
     f.validConfig.replace('https:', 'http:'),

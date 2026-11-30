@@ -16,12 +16,26 @@ else
   exit 1
 fi
 
-# Explicit arguments remain supported for existing deployments; the panel needs none.
-if [ "$#" -eq 0 ]; then
-  set -- "$PANEL_TASK" "$PANEL_CONFIG"
+# A pasted task runs inside the panel's generated script. Its positional arguments
+# belong to the panel (including its footer), not to this task. Leave them intact.
+# Only an explicit invocation of the standalone run.sh keeps the legacy CLI.
+if [ "${0##*/}" = run.sh ] && [ -f "$0" ] && [ "$#" -gt 0 ]; then
+  case "$1" in
+    check|stats)
+      [ "$#" -le 2 ] || { printf '%s\n' '错误：独立脚本只接受任务名和可选的配置文件绝对路径。' >&2; exit 2; }
+      PANEL_TASK=$1
+      if [ "$#" -eq 2 ]; then PANEL_CONFIG=$2; fi
+      ;;
+    -h|--help) printf '%s\n' '独立脚本用法：run.sh {check|stats} [配置文件绝对路径]'; exit 0 ;;
+    *) printf '%s\n' '错误：独立脚本任务名只能是 check 或 stats。' >&2; exit 2 ;;
+  esac
 fi
+case "$PANEL_TASK" in
+  check|stats) ;;
+  *) printf '%s\n' '错误：请将脚本顶部的 PANEL_TASK 设为 check 或 stats；未调用生产接口。' >&2; exit 2 ;;
+esac
 
-"$auto_bt_python" -I -u - "$@" <<'AUTO_BT_PYTHON'
+"$auto_bt_python" -I -u - "$PANEL_TASK" "$PANEL_CONFIG" <<'AUTO_BT_PYTHON' || exit $?
 import fcntl
 import http.client
 import json
@@ -50,22 +64,31 @@ def log(task, text, stream=sys.stdout):
     emit('[{}] [{}] {}'.format(stamp, task, text), stream)
 
 
-def require_private(path, kind, modes, message):
+def require_private(path, kind, modes, label):
     try:
         info = path.lstat()
     except FileNotFoundError:
-        raise TaskError(message) from None
-    if not kind(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in modes:
-        raise TaskError(message)
+        raise TaskError('{}不存在，请在宝塔「文件」核对 PANEL_CONFIG 的文件和上级目录。'.format(label)) from None
+    except (PermissionError, NotADirectoryError):
+        raise TaskError('无法访问{}，请检查上级路径是否为目录并允许任务用户进入。'.format(label)) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise TaskError('{}是符号链接，请使用实际的文件或目录。'.format(label))
+    if not kind(info.st_mode):
+        raise TaskError('{}类型不正确，PANEL_CONFIG 必须指向普通配置文件，不是目录。'.format(label))
+    if info.st_uid != os.geteuid():
+        raise TaskError('{}属主 UID 为 {}，任务执行用户 UID 为 {}；请在宝塔「文件 → 权限」核对所有者。'.format(
+            label, info.st_uid, os.geteuid()))
+    mode = stat.S_IMODE(info.st_mode)
+    if mode not in modes:
+        expected = ' 或 '.join(format(value, '04o') for value in modes)
+        raise TaskError('{}权限为 {:04o}，应为 {}；请只修改任务的私有目录或配置文件。'.format(label, mode, expected))
 
 
 def load_config(path):
     if not path.is_absolute():
         raise TaskError('配置必须使用绝对路径。')
-    require_private(path.parent, stat.S_ISDIR, (0o700,),
-                    '请在宝塔文件管理创建配置目录，设为 0700，且由任务用户拥有；不接受符号链接。')
-    require_private(path, stat.S_ISREG, (0o600, 0o400),
-                    '请在宝塔文件管理配置 cron.conf，文件须为 0600 或 0400，且由任务用户拥有；不接受符号链接。')
+    require_private(path.parent, stat.S_ISDIR, (0o700,), '配置目录')
+    require_private(path, stat.S_ISREG, (0o600, 0o400), '配置文件')
     with path.open(encoding='utf-8', newline='') as file:
         text = file.read(16385)
     if len(text) > 16384:
@@ -159,8 +182,11 @@ def run(task, config):
     # Pass an operator-supplied CA file explicitly; some system Python builds ignore it otherwise.
     tls = ssl.create_default_context(cafile=os.environ.get('SSL_CERT_FILE') or None)
     state = config.parent / 'state'
-    state.mkdir(mode=0o700, exist_ok=True)
-    require_private(state, stat.S_ISDIR, (0o700,), '状态目录必须由任务用户拥有，且权限为 0700；不接受符号链接。')
+    try:
+        state.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    require_private(state, stat.S_ISDIR, (0o700,), '状态目录')
     if task == 'check':
         log(task, '本地配置和运行环境检查通过；未调用生产接口。')
         return
@@ -186,19 +212,10 @@ def run(task, config):
         log(task, json.dumps(rollup_summary(body), separators=(',', ':')))
 
 
-def main(args):
+def main(task, config):
     os.umask(0o077)
-    help_text = '宝塔面板请全文粘贴脚本并设置 PANEL_TASK=check 或 stats。'
-    if len(args) == 1 and args[0] in ('--help', '-h'):
-        emit(help_text)
-        return 0
-    if not 1 <= len(args) <= 2 or args[0] not in ('check', 'stats'):
-        emit(help_text, sys.stderr)
-        return 2
-    task = args[0]
-    config = Path(args[1] if len(args) == 2 else '/etc/auto-bt/cron.conf')
     try:
-        run(task, config)
+        run(task, Path(config))
     except TaskError as error:
         log(task, '错误：{}'.format(error), sys.stderr)
         return 1
@@ -208,5 +225,5 @@ def main(args):
     return 0
 
 
-sys.exit(main(sys.argv[1:]))
+sys.exit(main(*sys.argv[1:]))
 AUTO_BT_PYTHON
