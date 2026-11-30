@@ -1,0 +1,4 @@
+# 复制到 /etc/auto-bt/cron.conf 后编辑；此模板不存放真实密钥。
+# 按字面读取，不要加 export、引号或行尾注释。请保留 LF 换行。
+SITE_URL=https://blog.example.com
+CRON_SECRET=REPLACE_ME
