@@ -1,17 +1,16 @@
 # Auto
 
-博客生产定时任务的维护入口。两个工作流独立运行，只向正式站点发送带 Bearer 鉴权的 HTTPS POST；不读取博客私库、不构建网站，也不保存 KV、Blob 或 SMTP 凭据。
+静态博客生产定时任务的维护入口。两个工作流独立运行，只向正式站点发送带 Bearer 鉴权的 HTTPS POST；不读取博客私库、不构建网站，也不保存 KV、Blob 或 SMTP 凭据。
 
 | 工作流 | 计划时间 | 接口 |
 | --- | --- | --- |
 | [文章统计汇总](.github/workflows/post-stats-rollup.yml) | 每 5 分钟 | `/blog-stats/rollup` |
 | [邮件次日续发](.github/workflows/email-drain.yml) | 每天北京时间 00:05（UTC 16:05） | `/api/cron/drain` |
 
-## 从旧定时器切换
+## 定时器
 
-1. **先停用旧来源。** 在旧仓库的 Actions 中停用同名任务，或先将删除旧工作流的提交合入旧仓库默认分支；也停用指向同一接口的其他定时器。等在途调用结束，统计汇总至少再等 65 秒。GitHub 的并发组只在同一仓库内有效。
-2. 在 **本仓库 → Settings → Secrets and variables → Actions → Repository secrets** 配置 `SITE_URL`（正式站点的 HTTPS 源地址，如 `https://blog.example.com`，不带路径或查询参数）和 `CRON_SECRET`（至少 16 字符，与生产端同名值一致）。旧仓库的 Secrets 不会自动迁移。不要把值写入文件、URL、Issue 或日志；仅授予可信维护者写权限。
-3. 将这两个工作流提交到本仓库**默认分支**并启用 Actions。打开 [Actions](https://github.com/cnxcdn/Auto/actions)，按需要选择任务，在默认分支点 **Run workflow** 验证。仅需要其中一个任务时，在另一个任务的 **… → Disable workflow** 中停用它。手动运行邮件任务会实际尝试续发待投递的邮件。
+1. 在 **本仓库 → Settings → Secrets and variables → Actions → Repository secrets** 配置 `SITE_URL`（正式站点的 HTTPS 源地址，如 `https://blog.example.com`，不带路径或查询参数）和 `CRON_SECRET`（至少 16 字符，与生产端同名值一致）。仅授予可信维护者写权限。
+2. 将这两个工作流提交到本仓库**默认分支**并启用 Actions。打开 [Actions](https://github.com/cnxcdn/Auto/actions)，按需要选择任务，在默认分支点 **Run workflow** 验证。仅需要其中一个任务时，在另一个任务的 **… → Disable workflow** 中停用它。手动运行邮件任务会实际尝试续发待投递的邮件。
 
 ## 验收与排障
 
