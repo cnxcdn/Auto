@@ -16,17 +16,16 @@ else
   exit 1
 fi
 
-# A pasted task runs inside the panel's generated script. Its positional arguments
-# belong to the panel (including its footer), not to this task. Leave them intact.
-# Only an explicit invocation of the standalone run.sh keeps the legacy CLI.
-if [ "${0##*/}" = run.sh ] && [ -f "$0" ] && [ "$#" -gt 0 ]; then
+# 面板会把任务包装进自己的脚本并追加日志分析命令；位置参数属于面板，不要解析。
+# 只有把本文件当独立脚本执行时才接受命令行参数。
+if [ "${0##*/}" = run-stats.sh ] && [ -f "$0" ] && [ "$#" -gt 0 ]; then
   case "$1" in
     check|stats)
       [ "$#" -le 2 ] || { printf '%s\n' '错误：独立脚本只接受任务名和可选的配置文件绝对路径。' >&2; exit 2; }
       PANEL_TASK=$1
       if [ "$#" -eq 2 ]; then PANEL_CONFIG=$2; fi
       ;;
-    -h|--help) printf '%s\n' '独立脚本用法：run.sh {check|stats} [配置文件绝对路径]'; exit 0 ;;
+    -h|--help) printf '%s\n' '独立脚本用法：run-stats.sh {check|stats} [配置文件绝对路径]'; exit 0 ;;
     *) printf '%s\n' '错误：独立脚本任务名只能是 check 或 stats。' >&2; exit 2 ;;
   esac
 fi
@@ -35,8 +34,7 @@ case "$PANEL_TASK" in
   *) printf '%s\n' '错误：请将脚本顶部的 PANEL_TASK 设为 check 或 stats；未调用生产接口。' >&2; exit 2 ;;
 esac
 
-# Keep the panel footer in the shell: pass the Python source as a single literal
-# argument, never as a stream terminated by a marker. Use double quotes inside.
+# 把 Python 源码作为单个字面量参数传给解释器，避免面板追加的 Shell 命令被误当成 Python。
 "$auto_bt_python" -I -u -c '
 import fcntl
 import http.client
@@ -127,7 +125,7 @@ def deadline(_signum, _frame):
     raise TimeoutError("HTTPS time limit exceeded")
 
 
-def post_rollup(host, port, key, tls):
+def post_json(host, port, key, tls, path, label, unavailable):
     timeout, limit = 45, 32768
     client = http.client.HTTPSConnection(host, port, timeout=8, context=tls)
     previous = signal.signal(signal.SIGALRM, deadline)
@@ -135,7 +133,7 @@ def post_rollup(host, port, key, tls):
     try:
         client.connect()
         client.sock.settimeout(timeout)
-        client.request("POST", "/blog-stats/rollup", body=b"", headers={
+        client.request("POST", path, body=b"", headers={
             "Authorization": b"Bearer " + key.encode("utf-8"),
             "User-Agent": "auto-bt-panel/1",
         })
@@ -144,14 +142,14 @@ def post_rollup(host, port, key, tls):
             if status == 401:
                 raise TaskError("HTTP 401：请核对正式域名及 CRON_SECRET 是否与生产端一致。")
             if status == 503:
-                raise TaskError("HTTP 503：检查生产函数配置、KV 绑定和日志。")
+                raise TaskError("HTTP 503：检查生产函数配置、{}和日志。".format(unavailable))
             if status != 200:
                 raise TaskError("HTTP {}：检查正式域名、路由及生产函数日志。".format(status))
             if response.length is not None and response.length > limit:
-                raise TaskError("统计响应超过 32 KiB，未输出正文。")
+                raise TaskError("{}响应超过 32 KiB，未输出正文。".format(label))
             data = response.read(limit + 1)
             if len(data) > limit:
-                raise TaskError("统计响应超过 32 KiB，未输出正文。")
+                raise TaskError("{}响应超过 32 KiB，未输出正文。".format(label))
             if response.length not in (None, 0):
                 raise http.client.IncompleteRead(data)
             return data
@@ -161,6 +159,10 @@ def post_rollup(host, port, key, tls):
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
         client.close()
+
+
+def post_stats(host, port, key, tls):
+    return post_json(host, port, key, tls, "/blog-stats/rollup", "统计", "KV 绑定")
 
 
 def rollup_summary(body):
@@ -205,7 +207,7 @@ def run(task, config):
             return
         marker.touch(mode=0o600)
         try:
-            body = post_rollup(host, port, key, tls)
+            body = post_stats(host, port, key, tls)
         finally:
             try:
                 marker.touch(mode=0o600)

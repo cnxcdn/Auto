@@ -11,13 +11,15 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const shell = '/bin/sh';
-const runScript = fileURLToPath(new URL('../run.sh', import.meta.url));
+const runStats = fileURLToPath(new URL('../run-stats.sh', import.meta.url));
+const runBackup = fileURLToPath(new URL('../run-backup.sh', import.meta.url));
 const taskLine = /^PANEL_TASK=check$/m;
 const configLine = /^PANEL_CONFIG=\/etc\/auto-bt\/cron\.conf$/m;
 const secretMarker = 'fixture-secret-sentinel';
 const secret = String.raw`${secretMarker}-$NOT_EXPANDED#\"'=just-for-tests`;
 const privateBody = 'private-response-sentinel';
 const statsRoute = '/blog-stats/rollup';
+const backupRoute = '/api/cron/backup';
 const through = 1735689600000;
 const statsBody = (status = 'published', value = through) => JSON.stringify({ status, through: value, private: privateBody });
 
@@ -127,9 +129,14 @@ authorityKeyIdentifier = keyid:always
   const putConfig = (contents = validConfig) => writeFileSync(config, contents, { mode: 0o600 });
   putConfig();
 
-  const source = readFileSync(runScript, 'utf8');
-  assert.match(source, taskLine);
-  assert.match(source, configLine);
+  const sources = {
+    stats: readFileSync(runStats, 'utf8'),
+    backup: readFileSync(runBackup, 'utf8'),
+  };
+  for (const source of Object.values(sources)) {
+    assert.match(source, taskLine);
+    assert.match(source, configLine);
+  }
   const holdLock = `import fcntl, subprocess, sys
 with open(sys.argv[1], 'ab') as locked:
     fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -144,12 +151,15 @@ with open(sys.argv[1], 'ab') as locked:
       utimesSync(timestamp, ago, ago);
     },
     async run(task = 'check', {
-      path = config, ok = true, trust = true, holdStatsLock = false, legacy = false, panelArgs = [], wrapper = false,
+      path = config, ok = true, trust = true, holdStatsLock = false, legacy = false, panelArgs = [], wrapper = false, script,
     } = {}) {
+      const kind = script ?? (task === 'backup' ? 'backup' : 'stats');
+      const source = sources[kind];
+      const scriptPath = kind === 'backup' ? runBackup : runStats;
       let args = ['-s', '--', ...panelArgs];
       let input = source.replace(taskLine, `PANEL_TASK=${task}`).replace(configLine, () => `PANEL_CONFIG=${quote(path)}`);
       if (legacy) {
-        args = [runScript, task, path];
+        args = [scriptPath, task, path];
         input = '';
       } else if (wrapper) {
         const jobFile = join(dir, 'bt-generated-job');
@@ -186,9 +196,16 @@ function summary(log) {
   return JSON.parse(lines[0].slice(lines[0].indexOf('{')));
 }
 
-function assertPost(f, before) {
-  assert.deepEqual(f.requests.slice(before), [{ method: 'POST', path: statsRoute, authorization: `Bearer ${secret}` }]);
+function assertPost(f, before, route = statsRoute) {
+  assert.deepEqual(f.requests.slice(before), [{ method: 'POST', path: route, authorization: `Bearer ${secret}` }]);
 }
+
+test('each panel script preflights on its own', options, async t => {
+  const f = await fixture(t);
+  assert.match(await f.run('check', { script: 'stats' }), /未调用生产接口/);
+  assert.match(await f.run('check', { script: 'backup' }), /未调用生产接口/);
+  assert.equal(f.connections(), 0);
+});
 
 test('pasting the default script into /bin/sh -s preflights without network access', options, async t => {
   const f = await fixture(t);
@@ -324,6 +341,48 @@ test('stats does not retry a dropped connection and enforces the 65-second coold
   f.ageStats();
   assert.deepEqual(summary(await f.run('stats')), { status: 'published', through, through_utc: '2025-01-01T00:00:00Z' });
   assertPost(f, 1);
+});
+
+
+test('panel backup posts once and emits only its summary', options, async t => {
+  const f = await fixture(t);
+  f.respond({
+    body: JSON.stringify({
+      data: { status: 'ok', key: 'blog/backup/edge-blog-backup-20261207030000.json', bytes: 12345,
+        records: { settings: 3, content: 42 }, deleted: 1, deleteFailed: 0, private: privateBody },
+    }),
+  });
+  const before = f.requests.length;
+  assert.deepEqual(summary(await f.run('backup')), {
+    status: 'ok', bytes: 12345, settings: 3, content: 42, deleted: 1, delete_failed: 0,
+  });
+  assertPost(f, before, backupRoute);
+  assert.deepEqual(readdirSync(f.state), ['backup.lock']);
+});
+
+test('backup accepts today\'s existing file and fails when COS is not configured', options, async t => {
+  const f = await fixture(t);
+  f.respond({ body: JSON.stringify({ data: { status: 'skipped', reason: 'already_backed_up' } }) });
+  assert.deepEqual(summary(await f.run('backup')), { status: 'skipped', reason: 'already_backed_up' });
+  const before = f.requests.length;
+  f.respond({ body: JSON.stringify({ data: { status: 'skipped', reason: 'cos_not_configured' } }) });
+  assert.match(await f.run('backup', { ok: false }), /COS 未配置/);
+  assertPost(f, before, backupRoute);
+});
+
+test('backup rejects malformed summaries and maps HTTP errors', options, async t => {
+  const f = await fixture(t);
+  for (const body of [
+    `<html>${privateBody}</html>`,
+    '{}',
+    JSON.stringify({ data: { status: 'ok', bytes: -1, records: { settings: 0, content: 0 }, deleted: 0, deleteFailed: 0 } }),
+  ]) {
+    f.respond({ body });
+    assert.match(await f.run('backup', { ok: false }), /备份|JSON/);
+  }
+  f.respond({ status: 401, body: JSON.stringify({ detail: privateBody }) });
+  assert.match(await f.run('backup', { ok: false }), /HTTP\s+401/);
+  assert.ok(f.requests.every(request => request.path === backupRoute), 'backup must only call its own route');
 });
 
 test('missing, insecure, or invalid configs fail before opening a connection', options, async t => {

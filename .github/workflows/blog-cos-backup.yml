@@ -1,0 +1,60 @@
+name: 每日 COS 备份
+
+on:
+  schedule:
+    # 19:00 UTC is 03:00 Asia/Shanghai. Scheduled events may start a few minutes late.
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+# The workflow only calls the production endpoint; no checkout or repository write access.
+permissions:
+  contents: read
+concurrency:
+  group: production-blog-cos-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.event.repository.private == false && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 调用生产备份接口
+        env:
+          SITE_URL: ${{ secrets.SITE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SITE_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ || ${#CRON_SECRET} -lt 16 || "$CRON_SECRET" == *$'\n'* || "$CRON_SECRET" == *$'\r'* ]]; then
+            echo '::error::请在此调度仓库设置 SITE_URL（正式站点的 HTTPS 源地址）和 CRON_SECRET（至少 16 字符）。'
+            exit 1
+          fi
+          # No redirects, retries, verbose headers, or raw response bodies in public logs.
+          reply="$RUNNER_TEMP/blog-cos-backup-response.json"
+          if ! status=$(curl --disable --proto '=https' --silent --connect-timeout 8 --max-time 120 --max-filesize 32768 \
+            --request POST --header "Authorization: Bearer $CRON_SECRET" \
+            --output "$reply" --write-out '%{http_code}' "${SITE_URL%/}/api/cron/backup"); then
+            echo '::error::未确认备份结果。请检查网络、超时和函数日志，不要立即重试。'
+            exit 1
+          fi
+          case "$status" in
+            200) ;;
+            401) echo '::error::HTTP 401：检查调度仓的 CRON_SECRET 与生产值，以及正式域名。'; exit 1 ;;
+            503) echo '::error::HTTP 503：检查生产函数配置和日志。'; exit 1 ;;
+            *) echo "::error::HTTP $status：请核对正式域名、路由和函数日志。"; exit 1 ;;
+          esac
+          if ! jq -cse '
+            select(length == 1) | .[0].data
+            | select(.status == "ok"
+                or (.status == "skipped" and .reason == "already_backed_up"))
+            | if .status == "ok" then
+                select((.bytes | type == "number") and (.deleted | type == "number") and (.deleteFailed | type == "number"))
+                | {status, bytes, deleted, delete_failed: .deleteFailed}
+              else
+                {status, reason}
+              end
+          ' "$reply" 2>/dev/null; then
+            echo '::error::未收到预期的备份 JSON，或 COS 尚未配置；请检查站点设置和路由。'
+            exit 1
+          fi
