@@ -45,8 +45,11 @@ import signal
 import ssl
 import stat
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+
+BEIJING = timezone(timedelta(hours=8))
 
 
 class TaskError(Exception):
@@ -59,7 +62,8 @@ def emit(text, stream=sys.stdout):
 
 
 def log(task, text, stream=sys.stdout):
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Keep panel logs on Beijing time even when the server clock uses another zone.
+    stamp = datetime.now(BEIJING).strftime("%Y-%m-%dT%H:%M:%S+08:00")
     emit("[{}] [{}] {}".format(stamp, task, text), stream)
 
 
@@ -169,10 +173,7 @@ def backup_summary(body):
         payload = json.loads(body)["data"]
         status = payload["status"]
         if status == "skipped":
-            reason = payload.get("reason")
-            if reason == "already_backed_up":
-                return {"status": "skipped", "reason": "already_backed_up"}
-            if reason == "cos_not_configured":
+            if payload.get("reason") == "cos_not_configured":
                 raise TaskError("COS 未配置，备份没有执行。")
             raise ValueError
         if status != "ok":

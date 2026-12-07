@@ -353,17 +353,19 @@ test('panel backup posts once and emits only its summary', options, async t => {
     }),
   });
   const before = f.requests.length;
-  assert.deepEqual(summary(await f.run('backup')), {
+  const log = await f.run('backup');
+  assert.match(log, /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00\] \[backup\]/, 'panel logs use Beijing time');
+  assert.deepEqual(summary(log), {
     status: 'ok', bytes: 12345, settings: 3, content: 42, deleted: 1, delete_failed: 0,
   });
   assertPost(f, before, backupRoute);
   assert.deepEqual(readdirSync(f.state), ['backup.lock']);
 });
 
-test('backup accepts today\'s existing file and fails when COS is not configured', options, async t => {
+test('backup no longer treats a skipped result as success and fails when COS is not configured', options, async t => {
   const f = await fixture(t);
   f.respond({ body: JSON.stringify({ data: { status: 'skipped', reason: 'already_backed_up' } }) });
-  assert.deepEqual(summary(await f.run('backup')), { status: 'skipped', reason: 'already_backed_up' });
+  assert.match(await f.run('backup', { ok: false }), /未收到预期的备份 JSON/);
   const before = f.requests.length;
   f.respond({ body: JSON.stringify({ data: { status: 'skipped', reason: 'cos_not_configured' } }) });
   assert.match(await f.run('backup', { ok: false }), /COS 未配置/);

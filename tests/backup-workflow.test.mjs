@@ -75,7 +75,6 @@ test('backup workflow is standalone, least-privilege and scheduled once a day', 
   assert.match(workflow, /--max-time 120/);
   assert.match(workflow, /--max-filesize 32768/);
   assert.doesNotMatch(workflow, /--location|--retry/);
-  assert.match(workflow, /already_backed_up/);
   assert.match(workflow, /cos_not_configured|未收到预期的备份 JSON/);
 });
 
@@ -89,10 +88,10 @@ test('a successful backup sends one authenticated POST and prints only the summa
   assert.ok(!args.some(arg => arg.includes(marker)), 'body must not be sent back');
 });
 
-test('an existing daily backup counts as success and a missing COS fails', { skip: noJq }, t => {
+test('a skipped backup and a missing COS both fail', { skip: noJq }, t => {
   const f = fixture(t);
   const skipped = JSON.stringify({ data: { status: 'skipped', reason: 'already_backed_up' } });
-  assert.match(f.run({ BODY: skipped, HTTP: '200' }), /already_backed_up/);
+  assert.match(f.run({ BODY: skipped, HTTP: '200' }, false), /未收到预期的备份 JSON/);
   f.run({ BODY: JSON.stringify({ data: { status: 'skipped', reason: 'cos_not_configured' } }), HTTP: '200' }, false);
   f.run({ BODY: '<html>' + marker + '</html>', HTTP: '200' }, false);
 });

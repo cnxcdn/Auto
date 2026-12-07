@@ -46,14 +46,11 @@ jobs:
           esac
           if ! jq -cse '
             select(length == 1) | .[0].data
-            | select(.status == "ok"
-                or (.status == "skipped" and .reason == "already_backed_up"))
-            | if .status == "ok" then
-                select((.bytes | type == "number") and (.deleted | type == "number") and (.deleteFailed | type == "number"))
-                | {status, bytes, deleted, delete_failed: .deleteFailed}
-              else
-                {status, reason}
-              end
+            | select(.status == "ok")
+            | select((.bytes | type == "number")
+                and (.deleted | type == "number")
+                and (.deleteFailed | type == "number"))
+            | {status, bytes, deleted, delete_failed: .deleteFailed}
           ' "$reply" 2>/dev/null; then
             echo '::error::未收到预期的备份 JSON，或 COS 尚未配置；请检查站点设置和路由。'
             exit 1
