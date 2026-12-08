@@ -129,7 +129,8 @@ def deadline(_signum, _frame):
 
 
 def post_json(host, port, key, tls, path, label, unavailable):
-    timeout, limit = 45, 32768
+    # Blog allows 60 seconds for the function; reserve time for the connection and gateway.
+    timeout, limit = 75, 32768
     client = http.client.HTTPSConnection(host, port, timeout=8, context=tls)
     previous = signal.signal(signal.SIGALRM, deadline)
     signal.alarm(timeout)
